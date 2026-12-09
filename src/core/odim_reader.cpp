@@ -719,7 +719,8 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
         const OdimSweep* geometry = geometrySweep(elevation);
         const double resolution = 360.0 / static_cast<double>(geometry->rayCount);
         const auto firstGateMeters =
-            static_cast<std::int16_t>(std::clamp(std::llround(geometry->rangeStartKm * 1000.0),
+            static_cast<std::int16_t>(std::clamp(std::llround(geometry->rangeStartKm * 1000.0 +
+                                                             geometry->rangeScaleM * 0.5),
                                                  static_cast<long long>(std::numeric_limits<std::int16_t>::min()),
                                                  static_cast<long long>(std::numeric_limits<std::int16_t>::max())));
         const auto spacingMeters = static_cast<std::uint16_t>(
@@ -749,7 +750,8 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                                                      kReflectivityOffset));
                 }
                 decoded.firstGateByProduct[reflectivityIndex] =
-                    static_cast<std::int16_t>(std::clamp(std::llround(sweep.rangeStartKm * 1000.0),
+                    static_cast<std::int16_t>(std::clamp(std::llround(sweep.rangeStartKm * 1000.0 +
+                                                                      sweep.rangeScaleM * 0.5),
                                                          static_cast<long long>(std::numeric_limits<std::int16_t>::min()),
                                                          static_cast<long long>(std::numeric_limits<std::int16_t>::max())));
                 decoded.gateSpacingByProduct[reflectivityIndex] = static_cast<std::uint16_t>(
@@ -775,7 +777,8 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                     }
                     const double slant =
                         static_cast<double>(firstGateMeters) + static_cast<double>(gate * spacingMeters);
-                    const double sweepFirst = sweep.rangeStartKm * 1000.0;
+                    const double sweepFirst =
+                        sweep.rangeStartKm * 1000.0 + sweep.rangeScaleM * 0.5;
                     long long source = 0;
                     if (sweep.rangeScaleM > 0.0) {
                         source = std::llround((slant - sweepFirst) / sweep.rangeScaleM);
@@ -825,7 +828,8 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                         }
                         const double slant = static_cast<double>(firstGateMeters) +
                                              static_cast<double>(gate * spacingMeters);
-                        const double sweepFirst = sweep.rangeStartKm * 1000.0;
+                        const double sweepFirst =
+                            sweep.rangeStartKm * 1000.0 + sweep.rangeScaleM * 0.5;
                         long long source = 0;
                         if (sweep.rangeScaleM > 0.0) {
                             source = std::llround((slant - sweepFirst) / sweep.rangeScaleM);
@@ -840,7 +844,8 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                     }
                 }
                 decoded.firstGateByProduct[productIndex] = static_cast<std::int16_t>(
-                    std::clamp(std::llround(sweep.rangeStartKm * 1000.0),
+                    std::clamp(std::llround(sweep.rangeStartKm * 1000.0 +
+                                            sweep.rangeScaleM * 0.5),
                                static_cast<long long>(std::numeric_limits<std::int16_t>::min()),
                                static_cast<long long>(std::numeric_limits<std::int16_t>::max())));
                 decoded.gateSpacingByProduct[productIndex] = static_cast<std::uint16_t>(
