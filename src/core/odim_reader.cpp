@@ -21,6 +21,9 @@ namespace {
 constexpr std::size_t kMaxElevations = 40;
 constexpr std::size_t kMaxRays = 1440;
 constexpr std::size_t kMaxGates = 4096;
+// ODIM PVOLs may carry more than eight moments (the documented NL PVOL has
+// nine); scanning the full group range lets data9+ feed the same product slots.
+constexpr int kMaxDataGroups = 32;
 // NEXRAD-compatible 16-bit packing so nativeValue() decodes ODIM gates
 // with zero special-casing downstream.
 constexpr float kReflectivityScale = 2.0F;
@@ -307,7 +310,7 @@ bool readMomentSweep(const hid_t dataset, const char* moment, OdimSweep* sweep) 
     // Find the dataN group carrying the requested quantity.
     // Note: data groups are not guaranteed contiguous (data1+data3 with no
     // data2 happens in the wild), so a missing group is skipped, not a stop.
-    for (int dataIndex = 1; dataIndex <= 8; ++dataIndex) {
+    for (int dataIndex = 1; dataIndex <= kMaxDataGroups; ++dataIndex) {
         char groupName[16];
         snprintf(groupName, sizeof(groupName), "data%d", dataIndex);
         H5Handle dataGroup = openGroup(dataset, groupName);
