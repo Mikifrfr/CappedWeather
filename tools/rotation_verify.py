@@ -146,16 +146,25 @@ def geometry_polygons(geometry: dict) -> list[list[tuple[float, float]]]:
     return [[(float(p[0]), float(p[1])) for p in poly[0]] for poly in raw if poly and poly[0]]
 
 
+def _feature_identifier(feature: dict, properties: dict, index: int) -> str:
+    ident = feature.get("id")
+    if ident is None or not str(ident).strip():
+        ident = properties.get("product_id")
+    if ident is None or not str(ident).strip():
+        return f"anonymous-{index}"
+    return str(ident).strip()
+
+
 def load_warnings(path: pathlib.Path, phenomena: set[str],
                   window: tuple[dt.datetime | None, dt.datetime | None] = (None, None)
                   ) -> list[Event]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     out, seen = [], set()
-    for feat in payload.get("features", []):
+    for index, feat in enumerate(payload.get("features", [])):
         props = feat.get("properties") or {}
         if str(props.get("phenomena", "")).upper() not in phenomena:
             continue
-        ident = str(feat.get("id") or props.get("product_id"))
+        ident = _feature_identifier(feat, props, index)
         if ident in seen:
             continue
         issue = props.get("issue") or props.get("polygon_begin")
