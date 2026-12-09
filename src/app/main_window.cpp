@@ -3004,9 +3004,25 @@ void MainWindow::prefetchSessionSpills(const std::shared_ptr<RadarSession>& sess
                     const auto live = guard->sessionFor(radarId, false);
                     if (!live) return;
                     if (installPrefetchedChunk(*live, volumeId, loaded, maxFrames)) {
-                        // Installed silently: no showFrame() here (that would
-                        // recurse into another prefetch). The next scrub or
-                        // playback step hits RAM instead of disk.
+                        // The installed volume is only useful if a panel is
+                        // parked on it. Repaint through the normal path when
+                        // so; otherwise it sits in RAM for the next scrub.
+                        bool shown = false;
+                        for (auto* panel : guard->maps_) {
+                            const auto panelSession = guard->sessionFor(panel->radarId(), false);
+                            if (panelSession != live || panelSession->frameIndex < 0 ||
+                                panelSession->frameIndex >=
+                                    static_cast<int>(panelSession->history.size()))
+                                continue;
+                            if (panelSession->history.at(static_cast<std::size_t>(
+                                    panelSession->frameIndex)).volumeId == volumeId) {
+                                shown = true;
+                                break;
+                            }
+                        }
+                        const auto active = guard->activeSession();
+                        if (shown && active && active->frameIndex >= 0)
+                            guard->showFrame(active->frameIndex);
                     }
                 },
                 Qt::QueuedConnection);
@@ -3232,18 +3248,14 @@ void MainWindow::rebuildTiltCombo() {
         rebuildTiltGrid();
         return;
     }
-    const auto currentChunk =
-        frameChunk(*session, static_cast<std::size_t>(session->frameIndex));
+    const auto& frame = session->history.at(
+        static_cast<std::size_t>(session->frameIndex));
+    // Resident-only: showFrame() runs this per playback tick, so never fault a
+    // spilled volume here. Keep the previous tilt list until the prefetcher
+    // installs the chunk and re-enters showFrame().
+    const auto currentChunk = frame.chunk;
     if (!currentChunk) {
-        // Spilled frame whose disk copy is gone: same empty treatment as no
-        // frame at all rather than dereferencing null.
-        tiltCombo_->clear();
-        tiltCombo_->addItem(QStringLiteral("Waiting for decoded tilts"));
-        tiltCombo_->setEnabled(false);
-        tiltValueButton_->setToolTip(
-            QStringLiteral("Volume data unavailable; reselect the radar or reload"));
-        map_->setElevationFilter(std::nullopt);
-        rebuildTiltGrid();
+        prefetchSessionSpills(session);
         return;
     }
     const auto& currentVolume = *currentChunk;
@@ -3645,11 +3657,15 @@ void MainWindow::showFrame(const int index) {
             }
         }
         panelSession->frameIndex = selected;
-        // Faults back from disk on spilled frames; a null chunk (unreadable
-        // spill) keeps the panel's current pixels instead of blanking it.
-        const auto panelChunk = frameChunk(*panelSession, static_cast<std::size_t>(selected));
-        if (!panelChunk) continue;
         const auto& panelFrame = panelSession->history.at(static_cast<std::size_t>(selected));
+        // Only a resident frame paints. A spilled frame keeps the panel's
+        // current pixels while the async spill prefetcher faults it in; the
+        // GUI thread never reads a volume from disk inside playback.
+        const auto panelChunk = panelFrame.chunk;
+        if (!panelChunk) {
+            prefetchSessionSpills(panelSession);
+            continue;
+        }
         // Per-panel availability: in mixed US+EU layouts each panel has its own
         // radar, so a product valid on one panel (e.g. ZDR on NEXRAD) can be
         // missing on another (OPERA single-pol). Fall back per panel instead of
@@ -3716,8 +3732,10 @@ void MainWindow::showFrame(const int index) {
     // comes from the pattern the decoder parsed out of RVOL blocks; a volume
     // without a vouchable pattern leaves it 0 and renders no token. The age
     // counts whole minutes from the honest UTC scan time.
-    const auto shownChunk = frameChunk(*session, static_cast<std::size_t>(session->frameIndex));
-    scanAgeState_ = ScanAgeState::fromFrame(frame, shownChunk.get());
+    // Count from the resident chunk when there is one; a spilled frame still
+    // carries its scan time and metadata, so never fault it just for the age
+    // block during animation.
+    scanAgeState_ = ScanAgeState::fromFrame(frame, frame.chunk.get());
     refreshScanAgeLabel();
     frameSlider_->setToolTip(QStringLiteral("Frame %1 of %2\n%3\n%4\n%5")
                                  .arg(session->frameIndex + 1).arg(session->history.size())
@@ -3736,7 +3754,11 @@ void MainWindow::showFrame(const int index) {
     refreshLayerBadges();
     updatePanelAttribution();
     refreshCrossSection();
-    refreshScanDialog();
+    // The scan pop-out re-runs processVelocity + VAD over the whole volume.
+    // While animation is running it would repeat that work every tick, and a
+    // hidden dialog has no consumer for it.
+    if (scanDialog_ && scanDialog_->isVisible() && !animationTimer_->isActive())
+        refreshScanDialog();
     scheduleRainfallEstimate();
     scheduleSpillPrefetch();
 }
@@ -3824,6 +3846,7 @@ void MainWindow::updatePlaybackControls() {
 
 void MainWindow::stopAnimation() {
     animationTimer_->stop();
+    if (scanDialog_ && scanDialog_->isVisible()) refreshScanDialog();
     if (playButton_->isChecked()) playButton_->setChecked(false);
     playButton_->setText(QStringLiteral("Play"));
 }
@@ -5236,13 +5259,24 @@ void MainWindow::rebuildTiltGrid() {
     if (!tiltGridBox_ || !tiltCombo_ || !tiltMinus_ || !tiltPlus_ || !tiltValueButton_) return;
     auto* layout = qobject_cast<QGridLayout*>(tiltGridBox_->layout());
     if (!layout) return;
+    const auto enabled = tiltCombo_->isEnabled() && tiltCombo_->count() > 0;
+    // Recreate the button grid only when the tilt list or selection actually
+    // changed. showFrame() runs this on every frame, and deleting/reallocating
+    // every button there was pure playback churn.
+    QString signature = QStringLiteral("%1|%2|%3").arg(enabled).arg(tiltCombo_->count()).arg(
+        tiltCombo_->currentIndex());
+    for (int i = 0; i < tiltCombo_->count(); ++i) {
+        signature += QLatin1Char('\x1f') + tiltCombo_->itemText(i) + QLatin1Char('=') +
+                     QString::number(tiltCombo_->itemData(i).toInt());
+    }
+    if (tiltGridBox_->property("tiltGridSignature").toString() == signature) return;
+    tiltGridBox_->setProperty("tiltGridSignature", signature);
     QLayoutItem* child = nullptr;
     while ((child = layout->takeAt(0)) != nullptr) {
         delete child->widget();
         delete child;
     }
     tiltGridButtons_.clear();
-    const auto enabled = tiltCombo_->isEnabled() && tiltCombo_->count() > 0;
     tiltMinus_->setEnabled(enabled);
     tiltPlus_->setEnabled(enabled);
     tiltValueButton_->setEnabled(enabled);
@@ -5727,8 +5761,14 @@ void MainWindow::refreshCrossSection() {
     const auto& frame = session->history.at(static_cast<std::size_t>(session->frameIndex));
     // Only live-update when the transect product is still valid.
     if (isDerivedProduct(map_->product())) return;
-    const auto chunk = frameChunk(*session, static_cast<std::size_t>(session->frameIndex));
-    if (!chunk) return;
+    // Live cross-section refresh follows the resident chunk only. A spilled
+    // frame keeps the last transect while the prefetcher faults it in; never
+    // block the playback tick on a disk read.
+    const auto chunk = frame.chunk;
+    if (!chunk) {
+        prefetchSessionSpills(session);
+        return;
+    }
     crossSectionWidget_->setData(chunk, map_->product(), map_->palette(),
                                  map_->customPalette(), map_->velocityProcessing());
     crossSectionDialog_->setWindowTitle(
