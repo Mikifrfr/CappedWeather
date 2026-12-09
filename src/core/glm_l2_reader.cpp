@@ -286,7 +286,7 @@ std::optional<std::vector<LightningFlash>> readGlmL2Lcfa(const std::string& path
                 flash.latitudeDeg = lat[i];
                 flash.longitudeDeg = lon[i];
                 flash.energyJ = (energy[i] == fillE) ? 0.0 : energy[i];
-                flash.areaKm2 = (area[i] == fillA) ? 0.0 : area[i];
+                flash.areaKm2 = (area[i] == fillA) ? 0.0 : area[i] * 1.0e-6;
                 flashes.push_back(flash);
             }
             result = std::move(flashes);
