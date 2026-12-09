@@ -153,6 +153,29 @@ int probeDecimals(const ProductKind product) {
     }
 }
 
+// Geometry of the transient hover readout, shared by paintProbe and the
+// dirty-rect invalidation in updateProbe so the repainted region is exactly
+// where the old and new labels live.
+QRectF probeReadoutRect(const QPointF& position, const QString& text, const QSize& canvasSize,
+                        const QFontMetrics& metrics) {
+    const auto boxText =
+        metrics.elidedText(text, Qt::ElideRight, std::max(80, canvasSize.width() - 28));
+    const auto textWidth = metrics.horizontalAdvance(boxText) + 12.0;
+    QRectF box(0, 0, textWidth, 23.0);
+    const double margin = 6.0;
+    auto x = position.x() + 14.0;
+    if (x + textWidth + margin > canvasSize.width()) x = position.x() - textWidth - 14.0;
+    if (x < margin)
+        x = std::min(position.x() + 14.0, canvasSize.width() - textWidth - margin);
+    auto y = position.y() + 14.0;
+    if (y + box.height() + margin > canvasSize.height())
+        y = position.y() - box.height() - 14.0;
+    y = std::clamp(y, margin,
+                   std::max(margin, canvasSize.height() - box.height() - margin));
+    box.moveTo(std::max(margin, x), y);
+    return box;
+}
+
 QColor productColor(const ProductKind product, const double normalized,
                     const RadarMapCanvas::PaletteKind palette, const int opacityPercent,
                     const QVector<RadarMapCanvas::PaletteStop>& custom = {}) {
@@ -508,6 +531,23 @@ QString basemapAttribution() {
     return basemapAttribution(effectiveProvider(provider, apiKey, customTemplate), QString());
 }
 
+namespace {
+// Painted attribution is static between settings changes; the settings apply
+// path clears the shared tile cache, which is also the attribution epoch. This
+// keeps QSettings/registry reads out of every paint frame.
+quint64 basemapAttributionGeneration = 1;
+QString basemapAttributionCache;
+
+QString cachedBasemapAttribution() {
+    static quint64 cachedGeneration = 0;
+    if (cachedGeneration != basemapAttributionGeneration) {
+        basemapAttributionCache = basemapAttribution();
+        cachedGeneration = basemapAttributionGeneration;
+    }
+    return basemapAttributionCache;
+}
+}  // namespace
+
 QVector<BasemapPreset> basemapPresets() {
     // Static radar-mosaic templates for the Custom slot. Both verified live
     // (HTTP 200 PNG tiles, Oct 2026): IEM is a fixed XYZ path, RainViewer
@@ -743,6 +783,7 @@ void RadarMapCanvas::clearSharedTileCache() {
     store.tiles.clear();
     store.staging.clear();
     store.pendingKeys.clear();
+    ++basemapAttributionGeneration;
     // In-flight replies carry the old endpoint's bytes: abort them and drop
     // the routing so their finish handlers release watchers instead of
     // publishing stale tiles under the new provider.
@@ -3266,6 +3307,47 @@ void RadarMapCanvas::paintDatPaths(QPainter& painter) {
     painter.restore();
 }
 
+namespace {
+QCache<QString, QImage>& hrrrRasterCache() {
+    static auto* cache = [] {
+        auto* result = new QCache<QString, QImage>;
+        result->setMaxCost(4);
+        return result;
+    }();
+    return *cache;
+}
+
+QCache<QString, QImage>& goesRasterCache() {
+    static auto* cache = [] {
+        auto* result = new QCache<QString, QImage>;
+        result->setMaxCost(4);
+        return result;
+    }();
+    return *cache;
+}
+
+QString paletteCacheIdentity(const RadarMapCanvas::PaletteKind palette,
+                             const QVector<RadarMapCanvas::PaletteStop>& custom) {
+    QString identity = QString::number(static_cast<int>(palette));
+    for (const auto& stop : custom) {
+        identity += QLatin1Char('|') + QString::number(stop.value, 'g', 9) +
+                    QLatin1Char(',') + QString::number(stop.color.rgba());
+    }
+    return identity;
+}
+
+QString rasterCacheKey(const QString& prefix, const QString& identity, const QPointF& center,
+                       const int zoom, const QSize& size) {
+    return QStringLiteral("%1|%2|%3|%4|%5|%6|%7")
+        .arg(prefix, identity)
+        .arg(qRound64(center.x() * 1e7))
+        .arg(qRound64(center.y() * 1e7))
+        .arg(zoom)
+        .arg(size.width())
+        .arg(size.height());
+}
+}  // namespace
+
 void RadarMapCanvas::paintHrrr(QPainter& painter) {
     // NOTE: no overlayAt branch for HRRR on purpose. The model field covers
     // the whole view wherever it holds echo, so a click card would steal
@@ -3285,8 +3367,30 @@ void RadarMapCanvas::paintHrrr(QPainter& painter) {
     std::size_t profileCells = 0;
     const bool profiling = qEnvironmentVariableIsSet("CAPPEDWEATHER_PAINT_PROFILE");
     if (profiling) profileClock.start();
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, false);
+    const auto rasterSize = size();
+    if (rasterSize.isEmpty()) return;
+    const auto key = rasterCacheKey(
+        QStringLiteral("hrrr"),
+        QStringLiteral("%1/%2/%3/%4/%5/%6/%7|%8")
+            .arg(frame.validEpochSeconds)
+            .arg(frame.nx)
+            .arg(frame.ny)
+            .arg(qRound64(frame.x0Km * 1e6))
+            .arg(qRound64(frame.y0Km * 1e6))
+            .arg(qRound64(frame.dxKm * 1e6))
+            .arg(qRound64(frame.dyKm * 1e6))
+            .arg(paletteCacheIdentity(palette_, customPalette_)),
+        center_, zoom_, rasterSize);
+    if (const auto* cached = hrrrRasterCache().object(key)) {
+        painter.drawImage(0, 0, *cached);
+        return;
+    }
+    // Rasterize the whole field once per frame/camera/palette instead of
+    // walking the grid with fillRect on every paint and pan pixel.
+    QImage raster(rasterSize, QImage::Format_ARGB32_Premultiplied);
+    raster.fill(Qt::transparent);
+    QPainter rasterPainter(&raster);
+    rasterPainter.setRenderHint(QPainter::Antialiasing, false);
     const QRectF viewport(rect().adjusted(-40, -40, 40, 40));
     const double cell = zoom_ >= 6 ? 4.0 : 2.5;
     for (std::size_t iy = 0; iy < frame.ny; ++iy) {
@@ -3301,18 +3405,20 @@ void RadarMapCanvas::paintHrrr(QPainter& painter) {
             const auto point =
                 screenPoint(lonLat.latitudeDeg, lonLat.longitudeDeg);
             if (!viewport.contains(point)) continue;
-            painter.fillRect(QRectF(point.x() - cell / 2.0, point.y() - cell / 2.0, cell, cell),
-                             colorForValue(ProductKind::Reflectivity, dbz, palette_, 45,
-                                           customPalette_));
+            rasterPainter.fillRect(
+                QRectF(point.x() - cell / 2.0, point.y() - cell / 2.0, cell, cell),
+                colorForValue(ProductKind::Reflectivity, dbz, palette_, 45, customPalette_));
             ++profileCells;
         }
     }
+    rasterPainter.end();
+    hrrrRasterCache().insert(key, new QImage(raster), 1);
+    painter.drawImage(0, 0, raster);
     if (profiling) {
         std::fprintf(stderr, "paintHrrr: %lld ms, %zu cells\n",
                      static_cast<long long>(profileClock.elapsed()),
                      static_cast<std::size_t>(profileCells));
     }
-    painter.restore();
 }
 
 void RadarMapCanvas::paintGoes(QPainter& painter) {
@@ -3336,19 +3442,37 @@ void RadarMapCanvas::paintGoes(QPainter& painter) {
     if (geo->lonDeg.size() != frame.nx * frame.ny ||
         geo->latDeg.size() != frame.nx * frame.ny)
         return;
+    const int imgW = width();
+    const int imgH = height();
+    if (imgW <= 0 || imgH <= 0) return;
+    const auto key = rasterCacheKey(
+        QStringLiteral("goes"),
+        QStringLiteral("%1/%2/%3/%4/%5/%6/%7/%8/%9/%10/%11")
+            .arg(frame.validEpochSeconds)
+            .arg(frame.channel)
+            .arg(frame.nx)
+            .arg(frame.ny)
+            .arg(qRound64(frame.x0Radians * 1e12))
+            .arg(qRound64(frame.y0Radians * 1e12))
+            .arg(qRound64(frame.dxRadians * 1e12))
+            .arg(qRound64(frame.dyRadians * 1e12))
+            .arg(goesExhaustiveForTest_ ? 1 : 0)
+            .arg(static_cast<qulonglong>(reinterpret_cast<quintptr>(geo.get())))
+            .arg(static_cast<qulonglong>(
+                reinterpret_cast<quintptr>(frame.brightnessCelsius.data()))),
+        center_, zoom_, QSize(imgW, imgH));
+    if (const auto* cached = goesRasterCache().object(key)) {
+        painter.drawImage(0, 0, *cached);
+        return;
+    }
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, false);
     // Screen-space raster: one direct-pixel pass plus a single drawImage,
     // instead of a QPainter fillRect per cell. Same sampled cells, same
     // gray ramp and alpha; dense overlaps resolve last-wins instead of
     // double-blending, which reads marginally lighter and is the more
-    // honest composite.
-    const int imgW = width();
-    const int imgH = height();
-    if (imgW <= 0 || imgH <= 0) {
-        painter.restore();
-        return;
-    }
+    // honest composite. The finished raster is cached by frame, camera and
+    // panel size so pan repaints do not rebuild the whole image.
     QImage image(imgW, imgH, QImage::Format_ARGB32);
     image.fill(Qt::transparent);
     const double worldSize = static_cast<double>(kTileSize * (1 << zoom_));
@@ -3481,6 +3605,7 @@ void RadarMapCanvas::paintGoes(QPainter& painter) {
         }
     }
     painter.drawImage(0, 0, image);
+    goesRasterCache().insert(key, new QImage(image), 1);
     if (profiling) {
         std::fprintf(stderr, "paintGoes: %lld ms, %zu cells\n",
                      static_cast<long long>(profileClock.elapsed()),
@@ -4847,19 +4972,9 @@ void RadarMapCanvas::paintProbe(QPainter& painter) {
     const auto metrics = painter.fontMetrics();
     const auto boxText = metrics.elidedText(probeText_, Qt::ElideRight,
                                             std::max(80, width() - 28));
-    const auto textWidth = metrics.horizontalAdvance(boxText) + 12.0;
-    QRectF box(0, 0, textWidth, 23.0);
     // Prefer down-right of the cursor, then flip to whichever quadrant has room,
-    // and finally clamp. The old two-branch flip drove x to about -270 in the
-    // left third of a 2x2 panel, hiding most of the readout.
-    const double margin = 6.0;
-    auto x = probePosition_.x() + 14.0;
-    if (x + textWidth + margin > width()) x = probePosition_.x() - textWidth - 14.0;
-    if (x < margin) x = std::min(probePosition_.x() + 14.0, width() - textWidth - margin);
-    auto y = probePosition_.y() + 14.0;
-    if (y + box.height() + margin > height()) y = probePosition_.y() - box.height() - 14.0;
-    y = std::clamp(y, margin, std::max(margin, height() - box.height() - margin));
-    box.moveTo(std::max(margin, x), y);
+    // and finally clamp. Shared with updateProbe's dirty-rect calculation.
+    const auto box = probeReadoutRect(probePosition_, probeText_, size(), metrics);
     painter.setPen(QPen(QColor(210, 220, 225), 1));
     painter.setBrush(QColor(5, 11, 14, 235));
     painter.drawRoundedRect(box, 3, 3);
@@ -5631,10 +5746,32 @@ RadarMapCanvas::ProbeSample RadarMapCanvas::sampleAtGeo(const QPointF& lonLat) c
 }
 
 void RadarMapCanvas::updateProbe(const QPointF& point) {
+    const auto previousPosition = probePosition_;
+    const auto previousText = probeText_;
     probePosition_ = point;
+    // Hover repaints only where the old and new readouts live. The old code
+    // invalidated the whole canvas on every debounced mouse move, re-marching
+    // the radar overlay and every raster layer for a 200 px text chip.
+    const auto repaintProbe = [&] {
+        if (!pinnedInfo_.isEmpty()) {
+            if (pinnedInfoCardRect_.isEmpty()) {
+                update();
+            } else {
+                update(pinnedInfoCardRect_.adjusted(-2.0, -2.0, 2.0, 2.0).toAlignedRect());
+            }
+            return;
+        }
+        const QFontMetrics metrics(hudFont(8, QFont::DemiBold));
+        const auto dirty =
+            probeReadoutRect(probePosition_, probeText_, size(), metrics)
+                .united(probeReadoutRect(previousPosition, previousText, size(), metrics))
+                .adjusted(-3.0, -3.0, 3.0, 3.0)
+                .toAlignedRect();
+        update(dirty);
+    };
     if (!pinnedInfo_.isEmpty()) {
         probeText_ = pinnedInfo_;
-        update();
+        repaintProbe();
         return;
     }
     // Nearest surface station, shared by every probe path below so hover
@@ -5657,7 +5794,7 @@ void RadarMapCanvas::updateProbe(const QPointF& point) {
     if (!sample.valid) {
         // No radar gate here, but a nearby station still answers the hover.
         probeText_ = metar.isEmpty() ? QString{} : metar.mid(3);
-        update();
+        repaintProbe();
         return;
     }
     // Reason-only samples (no gate under the cursor) carry no tilt/beam:
@@ -5671,7 +5808,7 @@ void RadarMapCanvas::updateProbe(const QPointF& point) {
                          .arg(sample.valueText)
                          .arg(sample.groundRangeMeters / 1000.0, 0, 'f', 1) +
                      metar;
-        update();
+        repaintProbe();
         return;
     }
     probeText_ = QStringLiteral("%1 | %2 km | %3%4 | tilt %5%4 | beam %6 km MSL")
@@ -5682,7 +5819,7 @@ void RadarMapCanvas::updateProbe(const QPointF& point) {
                      .arg(sample.elevationDegrees, 0, 'f', 1)
                      .arg(sample.beamMslMeters / 1000.0, 0, 'f', 2) +
                  metar;
-    update();
+    repaintProbe();
 }
 
 // TODO: future extraction point — move radar sweep rasterization out of the
@@ -6635,7 +6772,7 @@ void RadarMapCanvas::paintEvent(QPaintEvent*) {
                              painter.fontMetrics().elidedText(label, Qt::ElideRight,
                                                               static_cast<int>(text.width())));
         };
-        drawAttributionPlate(height() - 25.0, basemapAttribution());
+        drawAttributionPlate(height() - 25.0, cachedBasemapAttribution());
         if (!supplementalAttribution_.isEmpty())
             drawAttributionPlate(height() - 46.0, supplementalAttribution_);
     }
