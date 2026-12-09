@@ -83,6 +83,10 @@ def main() -> int:
         reports = [e for e in reports
                    if e.lat is not None and haversine_km(rlat, rlon, e.lat, e.lon) <= 150.0]
     print(f"truth: {len(warnings)} TOR warnings, {len(reports)} domain SPC tornado reports")
+    if not warnings and not reports:
+        print(f"{args.case.name}: no truth events in the case window; refusing to score",
+              file=sys.stderr)
+        return 2
 
     env = os.environ.copy()
     qt_bin = "C:/Qt/6.8.3/msvc2022_64/bin"

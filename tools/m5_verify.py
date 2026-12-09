@@ -56,11 +56,14 @@ def parse_time(value: str) -> dt.datetime:
 def load_jumps(path: pathlib.Path) -> list[Jump]:
     with path.open(newline="", encoding="utf-8") as stream:
         rows = csv.DictReader(stream)
-        return [
+        jumps = [
             Jump(parse_time(row["time"]), float(row["latitude"]), float(row["longitude"]),
                  float(row["sigma_level"]), float(row["flash_rate_per_min"]))
             for row in rows if row["kind"].strip() == "JUMP_START"
         ]
+    if not jumps:
+        raise ValueError(f"{path}: no JUMP_START rows")
+    return jumps
 
 
 def geometry_polygons(geometry: dict) -> list[list[tuple[float, float]]]:
@@ -136,6 +139,8 @@ def verify(jumps: list[Jump], warnings: list[Warning], lead_min: float = 0.0,
            domain_margin_deg: float = 1.0) -> Metrics:
     if not warnings:
         raise ValueError("warning set is empty")
+    if not jumps:
+        raise ValueError("jump set is empty")
     bounds = warning_bounds(warnings, domain_margin_deg)
     first_time = min(w.issue for w in warnings) - dt.timedelta(minutes=lead_max)
     last_time = max(w.issue for w in warnings) - dt.timedelta(minutes=lead_min)
