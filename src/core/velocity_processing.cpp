@@ -48,24 +48,30 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
             }
             const double raw = *native;
             double value = raw;
-            if (options.mode != VelocityProcessingMode::Native && std::isfinite(previous) &&
-                interval > 0.0) {
-                // Conditional unfold: only snap when the gate-to-gate jump
-                // exceeds Nyquist (a true fold jumps ~2*Nyquist). The old code
-                // always snapped, so small noise accumulated into stacked
-                // intervals (4x56 = 224 m/s monsters).
-                if (std::abs(raw - previous) > nyquist) {
+            if (options.mode != VelocityProcessingMode::Native) {
+                if (std::abs(raw) > nyquist) {
+                    // Raw already outside Nyquist: a genuinely dealiased or
+                    // storm-relative value is plausible as-is, and folding it
+                    // would snap it to the wrong interval. Keep raw unless it
+                    // exceeds the physical cap.
+                    if (options.maxPhysicalVelocityMetersPerSecond > 0.0 &&
+                        std::abs(raw) > options.maxPhysicalVelocityMetersPerSecond) {
+                        values[gate] = missing;
+                        previous = missing;
+                        continue;
+                    }
+                } else if (std::isfinite(previous) && interval > 0.0 &&
+                           std::abs(raw - previous) > nyquist) {
                     value = closestFold(raw, previous, interval);
-                }
-                if (options.maxPhysicalVelocityMetersPerSecond > 0.0 &&
-                    std::abs(value) > options.maxPhysicalVelocityMetersPerSecond &&
-                    std::abs(raw) <= nyquist) {
-                    // Over-unfolded: raw was inside Nyquist but the unfold
-                    // threw it past physical. Fail closed (NaN) so it can
-                    // never become a couplet, and hold previous for the
-                    // next gate instead of propagating the error.
-                    values[gate] = missing;
-                    continue;
+                    if (options.maxPhysicalVelocityMetersPerSecond > 0.0 &&
+                        std::abs(value) > options.maxPhysicalVelocityMetersPerSecond) {
+                        // Over-unfolded: fail closed (NaN) so it can never
+                        // become a couplet, and reset previous instead of
+                        // propagating the error to the next gate.
+                        values[gate] = missing;
+                        previous = missing;
+                        continue;
+                    }
                 }
             }
             values[gate] = static_cast<float>(value);
