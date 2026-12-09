@@ -20,7 +20,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from rotation_verify import load_detections, load_reports, load_warnings, verify  # noqa: E402
+from rotation_verify import (load_detections, load_reports, load_warnings,  # noqa: E402
+                             parse_window, verify)
 
 
 def floats(value: str) -> list[float]:
@@ -55,9 +56,10 @@ def main() -> int:
 
     case = json.loads((args.case / ".." / "cases.json").read_text(encoding="utf-8"))
     cfg = next(c for c in case["cases"] if c["id"] == args.case.name)
+    window = parse_window(cfg.get("window_start"), cfg.get("window_end"))
     warnings_path = args.case / "warnings.geojson"
     reports_path = args.case / "spc_rpts.csv"
-    warnings = load_warnings(warnings_path, {"TO"}) if warnings_path.exists() else []
+    warnings = load_warnings(warnings_path, {"TO"}, window) if warnings_path.exists() else []
     reports = []
     rlat, rlon = cfg["radar_lat"], cfg["radar_lon"]
     from rotation_verify import haversine_km
@@ -76,7 +78,8 @@ def main() -> int:
         warnings = kept
     if reports_path.exists():
         import datetime as dt
-        reports = load_reports(reports_path, dt.date.fromisoformat(cfg["convective_date"]))
+        reports = load_reports(reports_path, dt.date.fromisoformat(cfg["convective_date"]),
+                               window=window)
         reports = [e for e in reports
                    if e.lat is not None and haversine_km(rlat, rlon, e.lat, e.lon) <= 150.0]
     print(f"truth: {len(warnings)} TOR warnings, {len(reports)} domain SPC tornado reports")
@@ -109,7 +112,7 @@ def main() -> int:
         with det_path.open("w", encoding="utf-8", newline="") as stream:
             subprocess.run(cmd, stdout=stream, check=True, env=env)
         kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
-        dets = load_detections(det_path, kinds)
+        dets = load_detections(det_path, kinds, window)
         row: dict = {"meso_dv": meso, "tvs_dv": tvs, "min_reflect": ref, "max_dv": maxdv,
                      "same_sign_boost": ssb, "min_gate": mingate,
                      "single_tilt_tvs": sttvs, "rot_span": rotspan, "rot_shear": rotshear,

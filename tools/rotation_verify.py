@@ -77,7 +77,22 @@ def parse_time(value: str) -> dt.datetime:
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 
 
-def load_detections(path: pathlib.Path, kinds: set[str]) -> list[Detection]:
+def parse_window(start: str | None, end: str | None) -> tuple[dt.datetime | None, dt.datetime | None]:
+    window_start = parse_time(start) if start else None
+    window_end = parse_time(end) if end else None
+    if window_start is not None and window_end is not None and window_start >= window_end:
+        raise ValueError("window start must be before window end")
+    return window_start, window_end
+
+
+def in_window(when: dt.datetime, window: tuple[dt.datetime | None, dt.datetime | None]) -> bool:
+    start, end = window
+    return (start is None or when >= start) and (end is None or when < end)
+
+
+def load_detections(path: pathlib.Path, kinds: set[str],
+                    window: tuple[dt.datetime | None, dt.datetime | None] = (None, None)
+                    ) -> list[Detection]:
     out = []
     with path.open(newline="", encoding="utf-8") as stream:
         for row in csv.DictReader(stream):
@@ -89,7 +104,7 @@ def load_detections(path: pathlib.Path, kinds: set[str]) -> list[Detection]:
                                      float(row["lat"]), float(row["lon"])))
             except (KeyError, ValueError):
                 continue
-    return sorted(out, key=lambda d: d.time)
+    return sorted((d for d in out if in_window(d.time, window)), key=lambda d: d.time)
 
 
 def geometry_polygons(geometry: dict) -> list[list[tuple[float, float]]]:
@@ -99,7 +114,9 @@ def geometry_polygons(geometry: dict) -> list[list[tuple[float, float]]]:
     return [[(float(p[0]), float(p[1])) for p in poly[0]] for poly in raw if poly and poly[0]]
 
 
-def load_warnings(path: pathlib.Path, phenomena: set[str]) -> list[Event]:
+def load_warnings(path: pathlib.Path, phenomena: set[str],
+                  window: tuple[dt.datetime | None, dt.datetime | None] = (None, None)
+                  ) -> list[Event]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     out, seen = [], set()
     for feat in payload.get("features", []):
@@ -114,13 +131,18 @@ def load_warnings(path: pathlib.Path, phenomena: set[str]) -> list[Event]:
         if not issue or not polys:
             continue
         seen.add(ident)
-        out.append(Event(parse_time(issue), f"{props.get('phenomena')} {ident[-12:]}",
+        issued = parse_time(issue)
+        if not in_window(issued, window):
+            continue
+        out.append(Event(issued, f"{props.get('phenomena')} {ident[-12:]}",
                          None, None, polys))
     return sorted(out, key=lambda e: e.time)
 
 
 def load_reports(path: pathlib.Path, convective_date: dt.date,
-                 report_kind: str = "tornado", min_size_in: float = 0.0) -> list[Event]:
+                 report_kind: str = "tornado", min_size_in: float = 0.0,
+                 window: tuple[dt.datetime | None, dt.datetime | None] = (None, None)
+                 ) -> list[Event]:
     """SPC yymmdd_rpts.csv block reader (tornado / wind / hail sections).
 
     Tornado block starts at Time,F_Scale (pre-2012: Time,F-Scale) and ends at
@@ -165,6 +187,8 @@ def load_reports(path: pathlib.Path, convective_date: dt.date,
                     continue
             day = convective_date + (dt.timedelta(days=1) if hhmm < 1200 else dt.timedelta(0))
             t = dt.datetime(day.year, day.month, day.day, hhmm // 100, hhmm % 100, tzinfo=UTC)
+            if not in_window(t, window):
+                continue
             out.append(Event(t, f"{row.get('Location','')} {row.get('State','')} {hhmm:04d}",
                              lat, lon, None))
     return sorted(out, key=lambda e: e.time)
@@ -258,19 +282,28 @@ def main() -> int:
     p.add_argument("--radar", default=None,
                    help="LAT,LON filter: keep only SPC reports within --max-range-km of the radar")
     p.add_argument("--max-range-km", type=float, default=150.0)
+    p.add_argument("--window-start", default=None,
+                   help="ISO UTC start of the replay window (inclusive)")
+    p.add_argument("--window-end", default=None,
+                   help="ISO UTC end of the replay window (exclusive)")
     p.add_argument("--json-out", type=pathlib.Path)
     args = p.parse_args()
+    try:
+        window = parse_window(args.window_start, args.window_end)
+    except ValueError as exc:
+        p.error(str(exc))
     kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
-    dets = load_detections(args.detections, kinds)
+    dets = load_detections(args.detections, kinds, window)
     events: list[Event] = []
     if args.warnings:
         events += load_warnings(args.warnings,
-                                {s.strip().upper() for s in args.phenomena.split(",") if s.strip()})
+                                {s.strip().upper() for s in args.phenomena.split(",") if s.strip()},
+                                window)
     if args.reports:
         if not args.convective_date:
             p.error("--convective-date is required with --reports")
         cd = dt.date.fromisoformat(args.convective_date)
-        events += load_reports(args.reports, cd, args.report_kind, args.min_size_in)
+        events += load_reports(args.reports, cd, args.report_kind, args.min_size_in, window)
     if args.radar:
         try:
             rlat, rlon = (float(x) for x in args.radar.split(","))
