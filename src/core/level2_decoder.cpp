@@ -267,6 +267,7 @@ DecodedChunk decodeMessage31Chunk(const std::span<const std::byte> bytes, std::s
             const auto gates = readBigEndian16(bytes, blockOffset + 8);
             const auto firstGateRaw = readBigEndian16(bytes, blockOffset + 10);
             const auto spacing = readBigEndian16(bytes, blockOffset + 12);
+            const auto blockSize = readBigEndian16(bytes, blockOffset + 4);
             const auto wordBits = std::to_integer<std::uint8_t>(bytes[blockOffset + 19]);
             const auto scale = readFloat(bytes, blockOffset + 20);
             const auto offset = readFloat(bytes, blockOffset + 24);
@@ -280,7 +281,13 @@ DecodedChunk decodeMessage31Chunk(const std::span<const std::byte> bytes, std::s
             const auto firstGate = static_cast<std::int16_t>(*firstGateRaw);
             const auto dataOffset = blockOffset + kDataHeaderSize;
             const auto bytesPerGate = static_cast<std::size_t>(wordBits / 8);
-            if (dataOffset > radialEnd || radialEnd - dataOffset < *gates * bytesPerGate) {
+            // Trust the block's own declared size, not just the radial end: a
+            // short block whose payload spills into the next block's header
+            // would otherwise be read as gates.
+            if (!blockSize.has_value() ||
+                *blockSize < kDataHeaderSize + static_cast<std::size_t>(*gates) * bytesPerGate ||
+                *blockSize > radialEnd - blockOffset || dataOffset > radialEnd ||
+                radialEnd - dataOffset < *gates * bytesPerGate) {
                 ++result.rejectedBlocks;
                 continue;
             }
