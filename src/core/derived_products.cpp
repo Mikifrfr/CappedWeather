@@ -1045,17 +1045,27 @@ RainfallGrid accumulateRainfall(const std::vector<RainfallSample>& samples,
                 }
 
                 // Dual-pol veto first: CC sees non-meteorological returns that a
-                // single-pol threshold cannot.
-                if (sourceGate < sourceCorrelation.size()) {
-                    const auto ccRaw = sourceCorrelation[sourceGate];
-                    if (ccRaw > 1) {
-                        const auto cc = nativeValue(ccRaw,
-                                                    sourceRay.scaleByProduct.at(correlationIndex),
-                                                    sourceRay.offsetByProduct.at(correlationIndex));
-                        if (cc && std::isfinite(*cc) &&
-                            *cc < config.minimumCorrelationCoefficient) {
-                            cell.flags |= RainfallGateNonMeteorological;
-                            continue;
+                // single-pol threshold cannot. CC may carry its own range table
+                // (ODIM per-moment geometry), so map the REF gate's slant range
+                // into the CC table instead of reusing the REF index.
+                if (!sourceCorrelation.empty()) {
+                    const double sourceSlant =
+                        gateCenterSlantRange(sourceFirstGate, sourceSpacing, sourceGate);
+                    const auto ccGate = gateIndexForSlantRange(
+                        sourceSlant, sourceRay.firstGateByProduct.at(correlationIndex),
+                        sourceRay.gateSpacingByProduct.at(correlationIndex),
+                        sourceCorrelation.size());
+                    if (ccGate) {
+                        const auto ccRaw = sourceCorrelation[*ccGate];
+                        if (ccRaw > 1) {
+                            const auto cc = nativeValue(
+                                ccRaw, sourceRay.scaleByProduct.at(correlationIndex),
+                                sourceRay.offsetByProduct.at(correlationIndex));
+                            if (cc && std::isfinite(*cc) &&
+                                *cc < config.minimumCorrelationCoefficient) {
+                                cell.flags |= RainfallGateNonMeteorological;
+                                continue;
+                            }
                         }
                     }
                 }
