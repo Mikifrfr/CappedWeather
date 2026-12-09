@@ -193,48 +193,52 @@ def load_reports(path: pathlib.Path, convective_date: dt.date,
     the next Time,Speed header; wind runs to Time,Size; hail runs to EOF.
     Hail rows carry a Size column in inches; --min-size-in filters sub-severe.
     """
-    lines = path.read_text(encoding="utf-8").splitlines()
-    # Find tornado block: starts with Time,F_Scale header, ends at next Time,Speed header.
-    # Pre-2012 files spell it Time,F-Scale (hyphen).
-    header_idx = next((i for i, l in enumerate(lines)
-                       if l.startswith("Time,F_Scale") or l.startswith("Time,F-Scale")), -1)
-    wind_idx = next((i for i, l in enumerate(lines) if l.startswith("Time,Speed")), len(lines))
-    hail_idx = next((i for i, l in enumerate(lines) if l.startswith("Time,Size")), len(lines))
-    blocks = {"tornado": (header_idx, wind_idx, "F_Scale"),
-              "wind": (wind_idx, hail_idx, "Speed"),
-              "hail": (hail_idx, len(lines), "Size")}
-    if report_kind not in blocks:
+    if report_kind not in ("tornado", "wind", "hail"):
         raise ValueError(f"unknown report kind {report_kind!r}")
-    start, end, _ = blocks[report_kind]
-    if report_kind == "tornado" and start < 0:
-        # hyphen spelling fallback already covered above; truly absent file
-        return []
-    if start < 0 or start >= end:
+    # Decode with utf-8-sig: SPC files can carry a BOM before the first header.
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    # Tornado starts at Time,F_Scale (pre-2012: Time,F-Scale); each block ends
+    # at the next section header. A missing requested header must fail loudly.
+    tornado_idx = next((i for i, line in enumerate(lines)
+                        if line.startswith("Time,F_Scale") or line.startswith("Time,F-Scale")), -1)
+    wind_idx = next((i for i, line in enumerate(lines) if line.startswith("Time,Speed")), -1)
+    hail_idx = next((i for i, line in enumerate(lines) if line.startswith("Time,Size")), -1)
+    starts = {"tornado": tornado_idx, "wind": wind_idx, "hail": hail_idx}
+    start = starts[report_kind]
+    if start < 0:
+        raise ValueError(f"{path}: missing SPC {report_kind} section header")
+    if report_kind == "tornado":
+        later = [index for index in (wind_idx, hail_idx) if index > start]
+        end = min(later) if later else len(lines)
+    elif report_kind == "wind":
+        end = hail_idx if hail_idx > start else len(lines)
+    else:
+        end = len(lines)
+    if start >= end:
         return []
     out = []
-    with path.open(newline="", encoding="utf-8") as stream:
-        reader = csv.DictReader(lines[start:end])
-        for row in reader:
+    reader = csv.DictReader(lines[start:end])
+    for row in reader:
+        try:
+            hhmm = int(str(row.get("Time", "")).strip())
+            lat, lon = float(row.get("Lat", "")), float(row.get("Lon", ""))
+        except (ValueError, TypeError):
+            continue
+        if not (0 <= hhmm <= 2359 and hhmm % 100 < 60):
+            continue
+        if report_kind == "hail" and min_size_in > 0.0:
             try:
-                hhmm = int(str(row.get("Time", "")).strip())
-                lat, lon = float(row.get("Lat", "")), float(row.get("Lon", ""))
+                size = float(str(row.get("Size", "")).strip())
             except (ValueError, TypeError):
                 continue
-            if not (0 <= hhmm <= 2359 and hhmm % 100 < 60):
+            if size < min_size_in:
                 continue
-            if report_kind == "hail" and min_size_in > 0.0:
-                try:
-                    size = float(str(row.get("Size", "")).strip())
-                except (ValueError, TypeError):
-                    continue
-                if size < min_size_in:
-                    continue
-            day = convective_date + (dt.timedelta(days=1) if hhmm < 1200 else dt.timedelta(0))
-            t = dt.datetime(day.year, day.month, day.day, hhmm // 100, hhmm % 100, tzinfo=UTC)
-            if not in_window(t, window):
-                continue
-            out.append(Event(t, f"{row.get('Location','')} {row.get('State','')} {hhmm:04d}",
-                             lat, lon, None))
+        day = convective_date + (dt.timedelta(days=1) if hhmm < 1200 else dt.timedelta(0))
+        t = dt.datetime(day.year, day.month, day.day, hhmm // 100, hhmm % 100, tzinfo=UTC)
+        if not in_window(t, window):
+            continue
+        out.append(Event(t, f"{row.get('Location','')} {row.get('State','')} {hhmm:04d}",
+                         lat, lon, None))
     return sorted(out, key=lambda e: e.time)
 
 
