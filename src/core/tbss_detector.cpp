@@ -208,15 +208,24 @@ std::vector<TbssDetection> detectTbss(const DecodedChunk& chunk, const double ra
             }
             continue;
         }
-        double minAz = spikes[members.front()].azimuth;
-        double maxAz = minAz;
+        // Width is the occupied arc, not max-min: a 359/0/1 cluster spans
+        // 2 degrees, not 358. 360 - largest gap is wrap-safe.
+        std::vector<double> memberAzimuths;
+        memberAzimuths.reserve(members.size());
         double longest = 0.0;
         for (const auto m : members) {
-            minAz = std::min(minAz, spikes[m].azimuth);
-            maxAz = std::max(maxAz, spikes[m].azimuth);
+            memberAzimuths.push_back(spikes[m].azimuth);
             longest = std::max(longest, spikes[m].spikeEndSlant - spikes[m].spikeStartSlant);
         }
-        if (maxAz - minAz > config.maxClusterWidthDeg ||
+        std::sort(memberAzimuths.begin(), memberAzimuths.end());
+        double largestAzimuthGap = 0.0;
+        for (std::size_t i = 1; i < memberAzimuths.size(); ++i)
+            largestAzimuthGap =
+                std::max(largestAzimuthGap, memberAzimuths[i] - memberAzimuths[i - 1]);
+        largestAzimuthGap = std::max(largestAzimuthGap,
+                                     memberAzimuths.front() + 360.0 - memberAzimuths.back());
+        const double clusterWidthDeg = 360.0 - largestAzimuthGap;
+        if (clusterWidthDeg > config.maxClusterWidthDeg ||
             static_cast<int>(members.size()) > kMaxClusterRays) {
             if (diagnostics) diagnostics->wideCluster += static_cast<int>(members.size());
             continue;
