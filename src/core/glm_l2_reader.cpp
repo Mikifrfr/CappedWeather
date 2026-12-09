@@ -135,6 +135,28 @@ bool readScalarVarDouble(const int ncid, const int varid, double& out) {
     return nc_get_var1_double(ncid, varid, index, &out) == NC_NOERR;
 }
 
+// GLM LCFA stores unsigned integer fields in signed netCDF types and marks
+// them with _Unsigned. netCDF-C does not reinterpret the values for a double
+// read, so negative raw codes need the signed-width bias added before scaling.
+bool hasUnsignedAttribute(const int ncid, const int varid) {
+    nc_type type = NC_NAT;
+    std::size_t length = 0;
+    if (nc_inq_att(ncid, varid, "_Unsigned", &type, &length) != NC_NOERR) {
+        return false;
+    }
+    if (type != NC_CHAR || length == 0 || length > 8) {
+        return false;
+    }
+    char text[8] = {};
+    if (nc_get_att_text(ncid, varid, "_Unsigned", text) != NC_NOERR) {
+        return false;
+    }
+    std::string value(text, length);
+    const auto terminator = value.find('\0');
+    if (terminator != std::string::npos) value.resize(terminator);
+    return value == "true";
+}
+
 // Reads a 1-D variable as double, applying scale_factor/add_offset attributes.
 // Returns false when the variable is missing or its declared shape is unsafe.
 bool readVarScaled(const int ncid, const char* name, const std::size_t count,
@@ -144,6 +166,10 @@ bool readVarScaled(const int ncid, const char* name, const std::size_t count,
         return false;
     }
     if (!oneDimensionalExtent(ncid, varid, count)) {
+        return false;
+    }
+    nc_type varType = NC_NAT;
+    if (nc_inq_vartype(ncid, varid, &varType) != NC_NOERR) {
         return false;
     }
     out.assign(count, 0.0);
@@ -176,15 +202,25 @@ bool readVarScaled(const int ncid, const char* name, const std::size_t count,
     if (!std::isfinite(scale) || !std::isfinite(offset)) {
         return false;
     }
+    double unsignedOffset = 0.0;
+    if (hasUnsignedAttribute(ncid, varid)) {
+        if (varType == NC_SHORT) {
+            unsignedOffset = 65536.0;
+        } else if (varType == NC_INT) {
+            unsignedOffset = 4294967296.0;
+        }
+    }
     const double rawFill = hasFill ? fillValue : 0.0;
     for (double& v : out) {
+        const double raw = v;
+        const double unsignedRaw = raw < 0.0 ? raw + unsignedOffset : raw;
         // Exact compare is intentional: _FillValue sentinels are small integers
         // exactly representable as doubles, not computed floats.
-        if (hasFill && v == rawFill) {
+        if (hasFill && (raw == rawFill || unsignedRaw == rawFill)) {
             v = fillValue; // keep raw sentinel for the caller to filter
             continue;
         }
-        v = v * scale + offset;
+        v = unsignedRaw * scale + offset;
     }
     return true;
 }
