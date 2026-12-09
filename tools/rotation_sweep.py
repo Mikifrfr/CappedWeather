@@ -52,6 +52,8 @@ def main() -> int:
     p.add_argument("--lead-min", type=float, default=-10.0)
     p.add_argument("--lead-max", type=float, default=45.0)
     p.add_argument("--runtime-bin", type=pathlib.Path, default=None)
+    p.add_argument("--force", action="store_true",
+                   help="re-decode volumes even when detections-<tag>.csv already exists")
     args = p.parse_args()
 
     case = json.loads((args.case / ".." / "cases.json").read_text(encoding="utf-8"))
@@ -126,8 +128,11 @@ def main() -> int:
                "--same-sign-boost", str(ssb), "--min-gate", str(mingate),
                "--single-tilt-tvs", str(int(sttvs)),
                "--rot-span", str(rotspan), "--rot-shear", str(rotshear), "--csv"]
-        with det_path.open("w", encoding="utf-8", newline="") as stream:
-            subprocess.run(cmd, stdout=stream, check=True, env=env)
+        if det_path.exists() and not args.force:
+            print(f"reuse {det_path.name}", flush=True)
+        else:
+            with det_path.open("w", encoding="utf-8", newline="") as stream:
+                subprocess.run(cmd, stdout=stream, check=True, env=env)
         kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
         dets = load_detections(det_path, kinds, window, allow_empty=null_case)
         row: dict = {"meso_dv": meso, "tvs_dv": tvs, "min_reflect": ref, "max_dv": maxdv,

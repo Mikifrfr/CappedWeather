@@ -74,7 +74,13 @@ ALLOW_LOOKBACK = 4
 ALLOW_MIN_REASON = 8
 ALLOW_REJECTED_REASON = re.compile(r"^(todo|fixme|n/a|na|none|test|because)\b", re.IGNORECASE)
 
-SKIP_DIRS = {".git", "build", "dist", "node_modules", "__pycache__", ".worktrees"}
+SKIP_DIRS = {".git", "dist", "node_modules", "__pycache__", ".worktrees"}
+SKIP_DIR_PREFIXES = ("build", "cmake-build", "_cpack_packages")
+
+
+def _skip_dir(name: str) -> bool:
+    lowered = name.lower()
+    return lowered in SKIP_DIRS or lowered.startswith(SKIP_DIR_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -111,7 +117,7 @@ def iter_files(root: Path, suffixes: set[str], subdirs: tuple[str, ...] = ()) ->
         if not base.exists():
             continue
         for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            dirnames[:] = [d for d in dirnames if not _skip_dir(d)]
             for name in filenames:
                 path = Path(dirpath) / name
                 if path.suffix.lower() in suffixes:
