@@ -325,14 +325,15 @@ struct ColumnProfile {
 
 // Per-volume column profiles for one lowest-tilt ray. Cached per ray because
 // the accumulation asks for the same ray from several reference rays when the
-// azimuth grids differ, and the lookup tables are geometry-keyed like the
-// product derive.
+// azimuth grids differ. The geometry-keyed lookup tables are shared across the
+// interval volumes so a 40-volume rainfall window builds each table once.
 class ColumnProfiles {
 public:
     ColumnProfiles(const DecodedChunk& chunk, std::vector<Tilt> tilts,
-                   const double radarElevationMeters)
+                   const double radarElevationMeters,
+                   std::map<LookupKey, std::vector<GateLookup>>& sharedLookups)
         : chunk_(chunk), tilts_(std::move(tilts)),
-          radarElevationMeters_(radarElevationMeters) {}
+          radarElevationMeters_(radarElevationMeters), lookupCache_(sharedLookups) {}
 
     const ColumnProfile& forRay(const std::size_t rayIndex) {
         const auto found = cache_.find(rayIndex);
@@ -411,7 +412,7 @@ private:
     const DecodedChunk& chunk_;
     std::vector<Tilt> tilts_;
     double radarElevationMeters_ = 0.0;
-    std::map<LookupKey, std::vector<GateLookup>> lookupCache_;
+    std::map<LookupKey, std::vector<GateLookup>>& lookupCache_;
     std::map<std::size_t, ColumnProfile> cache_;
 };
 
@@ -862,6 +863,9 @@ RainfallGrid accumulateRainfall(const std::vector<RainfallSample>& samples,
     // Geometry-keyed mapping cache: the same pair of range tables repeats for
     // every ray and every volume of one product.
     std::map<RainfallMapKey, std::vector<RainfallGateMap>> gateMapCache;
+    // Column lookup tables are geometry-keyed too; keep them across interval
+    // volumes instead of rebuilding them for every step of the window.
+    std::map<LookupKey, std::vector<GateLookup>> sharedLookups;
 
     for (std::size_t sampleIndex = 0; sampleIndex < ordered.size(); ++sampleIndex) {
         double intervalSeconds = 0.0;
@@ -891,7 +895,8 @@ RainfallGrid accumulateRainfall(const std::vector<RainfallSample>& samples,
         }
         summary.coveredSeconds += intervalSeconds;
 
-        ColumnProfiles profiles(*ordered[sampleIndex].chunk, tilts, radarElevationMeters);
+        ColumnProfiles profiles(*ordered[sampleIndex].chunk, tilts, radarElevationMeters,
+                                sharedLookups);
         const auto& lowestTilt = tilts.front();
         const double tenthsPerInterval = intervalSeconds / 360.0;  // rate[mm/h] -> 0.1 mm
 
