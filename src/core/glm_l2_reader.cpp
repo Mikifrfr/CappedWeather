@@ -257,6 +257,10 @@ std::optional<std::vector<LightningFlash>> readGlmL2Lcfa(const std::string& path
         nc_close(ncid);
         return std::vector<LightningFlash>{};
     }
+    if (dimsOk && !std::isfinite(productTime)) {
+        nc_close(ncid);
+        return std::nullopt;
+    }
 
     if (dimsOk) {
         std::vector<double> timeOffset, lat, lon, energy, area;
@@ -277,16 +281,30 @@ std::optional<std::vector<LightningFlash>> readGlmL2Lcfa(const std::string& path
                 return std::nullopt;
             }
             for (std::size_t i = 0; i < flashCount; ++i) {
+                // Fill checks use exact compares by design; finite/range checks
+                // are separate because NaN never equals a sentinel.
                 if (lat[i] == fillLat || lon[i] == fillLon || timeOffset[i] == fillT) {
                     continue; // sentinel / missing geometry
                 }
+                if (!std::isfinite(lat[i]) || lat[i] < -90.0 || lat[i] > 90.0 ||
+                    !std::isfinite(lon[i]) || lon[i] < -180.0 || lon[i] > 180.0 ||
+                    !std::isfinite(timeOffset[i]) || std::abs(timeOffset[i]) > 86400.0) {
+                    continue; // corrupt coordinate / time offset
+                }
+                const double timeEpochSec =
+                    static_cast<double>(kGoesEpochUnixSec) + productTime + timeOffset[i];
+                if (!std::isfinite(timeEpochSec)) {
+                    continue;
+                }
                 LightningFlash flash;
                 flash.id = ids[i];
-                flash.timeEpochSec = static_cast<double>(kGoesEpochUnixSec) + productTime + timeOffset[i];
+                flash.timeEpochSec = timeEpochSec;
                 flash.latitudeDeg = lat[i];
                 flash.longitudeDeg = lon[i];
-                flash.energyJ = (energy[i] == fillE) ? 0.0 : energy[i];
-                flash.areaKm2 = (area[i] == fillA) ? 0.0 : area[i] * 1.0e-6;
+                flash.energyJ =
+                    (energy[i] == fillE || !std::isfinite(energy[i])) ? 0.0 : energy[i];
+                flash.areaKm2 =
+                    (area[i] == fillA || !std::isfinite(area[i])) ? 0.0 : area[i] * 1.0e-6;
                 flashes.push_back(flash);
             }
             result = std::move(flashes);

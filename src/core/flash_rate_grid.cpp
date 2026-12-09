@@ -18,6 +18,14 @@ void FlashRateGrid::unpackKey(const std::int64_t key, int& cellX, int& cellY) {
 }
 
 void FlashRateGrid::addFlash(const double timeEpochSec, const double latitudeDeg, const double longitudeDeg) {
+    // The reader rejects non-finite geometry, but this is the last boundary
+    // before std::floor() -> int casts: never let NaN/Inf reach the cell key.
+    if (!std::isfinite(timeEpochSec) || !std::isfinite(latitudeDeg) ||
+        !std::isfinite(longitudeDeg) || !std::isfinite(config_.cellSizeDeg) ||
+        config_.cellSizeDeg <= 0.0 || latitudeDeg < -90.0 || latitudeDeg > 90.0 ||
+        longitudeDeg < -180.0 || longitudeDeg > 180.0) {
+        return;
+    }
     const int cellX = static_cast<int>(std::floor(longitudeDeg / config_.cellSizeDeg));
     const int cellY = static_cast<int>(std::floor(latitudeDeg / config_.cellSizeDeg));
     auto [it, inserted] = cells_.try_emplace(cellKey(cellX, cellY), config_.jump);
