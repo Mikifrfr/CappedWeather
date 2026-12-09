@@ -29,7 +29,6 @@ std::vector<HailCore> detectHailCores(const DecodedChunk& chunk,
                                       const double radarLongitudeDeg,
                                       const double radarElevationMeters,
                                       const HailConfig config) {
-    (void)radarElevationMeters;  // ET18 arrives as MSL; param kept for API symmetry
     const auto reflIndex = static_cast<std::size_t>(ProductKind::Reflectivity);
     const auto vilIndex = static_cast<std::size_t>(ProductKind::VerticallyIntegratedLiquid);
     const auto etIndex = static_cast<std::size_t>(ProductKind::EchoTop);
@@ -60,12 +59,15 @@ std::vector<HailCore> detectHailCores(const DecodedChunk& chunk,
                                            ray.offsetByProduct.at(etIndex));
             if (!vil || !etKft) continue;
             if (*vil < config.minVilKgPerSquareMeter) continue;
-            const double topMeters = *etKft * 304.8;
+            const double topMeters = *etKft * 304.8;  // ET18 arrives MSL
+            // The echo-top floor and VIL density are AGL quantities: a high
+            // radar site must not turn a shallow MSL top into a severe VILD.
+            const double topAgl = topMeters - radarElevationMeters;
             // Zero/negative/non-finite tops divide into inf/NaN densities
             // that sail past the threshold below. Geometry noise, not hail.
-            if (!std::isfinite(topMeters) || topMeters < config.minEchoTopMeters) continue;
-            if (topMeters <= 0.0) continue;
-            const double vild = *vil * 1000.0 / topMeters;
+            if (!std::isfinite(topAgl) || topAgl < config.minEchoTopMeters) continue;
+            if (topAgl <= 0.0) continue;
+            const double vild = *vil * 1000.0 / topAgl;
             if (!std::isfinite(vild) || vild < config.minVildGPerCubicMeter) continue;
             const auto ref = nativeValue(reflField[gate], ray.scaleByProduct.at(reflIndex),
                                          ray.offsetByProduct.at(reflIndex));
