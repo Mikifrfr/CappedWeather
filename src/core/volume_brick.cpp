@@ -70,6 +70,15 @@ bool brickVoxelInterpolated(const VolumeBrick& brick, const std::size_t flatInde
 VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind product,
                              const VolumeBrickDims& dims, const bool incomplete) {
     VolumeBrick brick;
+    // A degenerate box has no voxel to address: voxelAxis() would clamp to
+    // count-1 == -1 (undefined) and the resulting index would wrap to SIZE_MAX.
+    if (dims.nx <= 0 || dims.ny <= 0 || dims.nz <= 0 ||
+        !std::isfinite(dims.halfExtentMeters) || !std::isfinite(dims.topMeters) ||
+        dims.halfExtentMeters <= 0.0 || dims.topMeters <= 0.0) {
+        brick.product = product;
+        brick.incomplete = incomplete;
+        return brick;
+    }
     brick.nx = dims.nx;
     brick.ny = dims.ny;
     brick.nz = dims.nz;
