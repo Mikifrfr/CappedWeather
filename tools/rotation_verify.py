@@ -90,20 +90,52 @@ def in_window(when: dt.datetime, window: tuple[dt.datetime | None, dt.datetime |
     return (start is None or when >= start) and (end is None or when < end)
 
 
+def _detection_float(row: dict, field: str, path: pathlib.Path, line: int,
+                     required: bool) -> float | None:
+    raw = str(row.get(field, "")).strip()
+    if not raw:
+        if required:
+            raise ValueError(f"{path}:{line}: missing {field} for a TVS/MESO detection")
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{path}:{line}: invalid {field} {raw!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{path}:{line}: non-finite {field} {raw!r}")
+    if value < 0.0:
+        raise ValueError(f"{path}:{line}: negative {field} {value:g}")
+    return value
+
+
 def load_detections(path: pathlib.Path, kinds: set[str],
                     window: tuple[dt.datetime | None, dt.datetime | None] = (None, None)
                     ) -> list[Detection]:
     out = []
     with path.open(newline="", encoding="utf-8") as stream:
-        for row in csv.DictReader(stream):
+        for line, row in enumerate(csv.DictReader(stream), 2):
             kind = row.get("kind", "").strip().upper()
             if kinds and kind not in kinds:
                 continue
             try:
-                out.append(Detection(parse_time(row["volume_time"]), kind,
-                                     float(row["lat"]), float(row["lon"])))
-            except (KeyError, ValueError):
-                continue
+                when = parse_time(row["volume_time"])
+                lat, lon = float(row["lat"]), float(row["lon"])
+            except (KeyError, ValueError) as exc:
+                raise ValueError(f"{path}:{line}: invalid detection row: {exc}") from None
+            if not (math.isfinite(lat) and math.isfinite(lon)
+                    and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                raise ValueError(f"{path}:{line}: invalid detection position {lat:g},{lon:g}")
+            required = kind in ("TVS", "MESO")
+            delta_v = _detection_float(row, "delta_v_mps", path, line, required)
+            _detection_float(row, "depth_m", path, line, required)
+            _detection_float(row, "diameter_km", path, line, required)
+            if required and (delta_v is None or delta_v <= 0.0):
+                raise ValueError(
+                    f"{path}:{line}: {kind} delta_v_mps must be a cyclonic (positive) value"
+                )
+            out.append(Detection(when, kind, lat, lon))
+    if not out:
+        raise ValueError(f"{path}: no detections for kinds {','.join(sorted(kinds))}")
     return sorted((d for d in out if in_window(d.time, window)), key=lambda d: d.time)
 
 
