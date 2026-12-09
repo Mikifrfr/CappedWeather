@@ -106,11 +106,12 @@ std::vector<CirculationDetection> detectCirculations(
             const auto& velA = dealiasedVelocity[rays[p]];
             const auto& velB = dealiasedVelocity[rays[(p + 1) % rays.size()]];
             const auto spacing = rayA.gateSpacingByProduct[velocityIndex];
-            if (spacing == 0) continue;
+            const auto spacingB = rayB.gateSpacingByProduct[velocityIndex];
+            if (spacing == 0 || spacingB == 0) continue;
             const auto firstGate = rayA.firstGateByProduct[velocityIndex];
+            const auto firstGateB = rayB.firstGateByProduct[velocityIndex];
             const auto sepDeg = angularSepDeg(rayB.azimuthDegrees, rayA.azimuthDegrees);
             if (sepDeg <= 0.0 || sepDeg > 5.0) continue;
-            const auto gateCount = std::min(velA.size(), velB.size());
             // Range-adjacent couplet gates cluster into one candidate.
             // Single-gate hits are speckle (receiver noise is gate-scale);
             // real couplets span several 250 m gates.
@@ -122,9 +123,8 @@ std::vector<CirculationDetection> detectCirculations(
             auto flushRun = [&]() {
                 if (inRun && runGates >= config.minRunGates &&
                     runBestDeltaV >= config.mesoBaseDeltaV + config.mesoRangeSlope * run.rangeKm &&
-                    reflectivityAt(chunk.rays[rays[p]], chunk.rays[rays[(p + 1) % rays.size()]],
-                                   runBestSlant)
-                            .value_or(-100.0) >= config.minReflectivityDbz) {
+                    reflectivityAt(rayA, rayB, runBestSlant).value_or(-100.0) >=
+                        config.minReflectivityDbz) {
                     tilt.couplets.push_back(run);
                 }
                 inRun = false;
@@ -132,11 +132,16 @@ std::vector<CirculationDetection> detectCirculations(
                 runGates = 0;
             };
             int gap = 0;
-            for (std::size_t gate = 0; gate < gateCount; ++gate) {
+            for (std::size_t gate = 0; gate < velA.size(); ++gate) {
                 const double v0 = velA[gate];
-                const double v1 = velB[gate];
                 const double slant = static_cast<double>(firstGate) +
                                      static_cast<double>(gate) * spacing;
+                // RayB may carry a different range table (split/mixed cuts);
+                // read its gate at rayA's slant range, never at the same index.
+                const auto gateB =
+                    gateIndexForSlantRange(slant, firstGateB, spacingB, velB.size());
+                const double v1 = gateB ? static_cast<double>(velB[*gateB])
+                                        : std::numeric_limits<double>::quiet_NaN();
                 const double rangeKmEarly = slant / 1000.0;
                 const double deltaVEarly =
                     (std::isfinite(v0) && std::isfinite(v1)) ? std::abs(v1 - v0) : 0.0;
@@ -192,7 +197,6 @@ std::vector<CirculationDetection> detectCirculations(
                 if (deltaV > runBestDeltaV) {
                     runBestDeltaV = deltaV;
                     runBestSlant = slant;
-                    runBestDeltaV = deltaV;
                     run.latitudeDeg = pos.latitude;
                     run.longitudeDeg = pos.longitude;
                     run.heightMetersAgl = beam.heightAboveRadarMeters;
