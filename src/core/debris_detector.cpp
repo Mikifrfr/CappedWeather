@@ -12,6 +12,9 @@
 namespace cappedweather {
 namespace {
 
+// A single noisy gate is not a debris hole: a real TDS spans several gates.
+constexpr int kMinLowCcGates = 3;
+
 double angularSepDeg(double a, double b) {
     double d = std::fmod(a - b, 360.0);
     if (d < -180.0) d += 360.0;
@@ -64,6 +67,7 @@ std::vector<TdsDetection> detectDebrisSignatures(
         double bestElev = 0.0;
         double zdrSum = 0.0;
         int zdrCount = 0;
+        int lowCcGates = 0;
         std::vector<double> outerCc;
         outerCc.reserve(64);
 
@@ -124,6 +128,7 @@ std::vector<TdsDetection> detectDebrisSignatures(
                         }
                     }
                 }
+                if (*cc <= config.maxCorrelationCoefficient) ++lowCcGates;
                 if (*cc < bestCc) {
                     bestCc = *cc;
                     bestRef = ref;
@@ -135,6 +140,8 @@ std::vector<TdsDetection> detectDebrisSignatures(
         }
         if (!std::isfinite(bestCc) || bestCc > config.maxCorrelationCoefficient) continue;
         if (!std::isfinite(bestRef) || bestRef < config.minReflectivityDbz) continue;
+        // One noisy gate is not a debris hole; require a spatial run of them.
+        if (lowCcGates < kMinLowCcGates) continue;
         if (config.minContrast > 0.0) {
             // Debris is a compact hole: surroundings must read clearly more
             // meteorological. A broad hail-shield depression fails here.
