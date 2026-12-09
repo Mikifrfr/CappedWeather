@@ -44,6 +44,9 @@ std::optional<BrickIndex> brickIndexOf(const VolumeBrick& brick, const double xM
         !(brick.halfExtentMeters > 0.0)) {
         return std::nullopt;
     }
+    if (!std::isfinite(xMeters) || !std::isfinite(yMeters) || !std::isfinite(zMeters)) {
+        return std::nullopt;
+    }
     const double localX = xMeters - brick.centerXMeters;
     const double localY = yMeters - brick.centerYMeters;
     if (std::fabs(localX) > brick.halfExtentMeters || std::fabs(localY) > brick.halfExtentMeters ||
@@ -138,6 +141,12 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
             const EnuPoint point = gateEnu(ray.azimuthDegrees, slant, ray.elevationDegrees);
             const double localX = point.x - brick.centerXMeters;
             const double localY = point.y - brick.centerYMeters;
+            // A corrupt ray (NaN azimuth/elevation or a bad spill file) would
+            // otherwise pass the fabs() bounds test and reach voxelAxis() as a
+            // non-finite coordinate, where floor() to int is undefined.
+            if (!std::isfinite(localX) || !std::isfinite(localY) || !std::isfinite(point.z)) {
+                continue;
+            }
             if (std::fabs(localX) > brick.halfExtentMeters ||
                 std::fabs(localY) > brick.halfExtentMeters || point.z < 0.0 ||
                 point.z > brick.topMeters) {
@@ -221,6 +230,9 @@ std::optional<float> sampleBrickNearest(const VolumeBrick& brick, const double x
 std::optional<BrickSample> sampleBrickTrilinear(const VolumeBrick& brick, const double xMeters,
                                                 const double yMeters, const double zMeters) {
     if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0) return std::nullopt;
+    if (!std::isfinite(xMeters) || !std::isfinite(yMeters) || !std::isfinite(zMeters)) {
+        return std::nullopt;
+    }
     const double localX = xMeters - brick.centerXMeters;
     const double localY = yMeters - brick.centerYMeters;
     if (std::fabs(localX) > brick.halfExtentMeters || std::fabs(localY) > brick.halfExtentMeters ||
