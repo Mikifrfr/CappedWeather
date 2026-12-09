@@ -187,8 +187,10 @@ bool readAttrString(const hid_t object, const char* name, std::string* out) {
     return true;
 }
 
-// One parsed moment sweep: raw floating-point gate values per ray plus the
-// geometry and calibration needed to pack them into DecodedRays.
+// One parsed moment sweep: raw integer gate codes per ray plus the geometry
+// and calibration needed to pack them into DecodedRays. The raw codes (not a
+// per-gate double copy) are staged so the HDF5 lock can be released before the
+// CPU-heavy unpack/pack pass.
 struct OdimSweep {
     double elevationDegrees = 0.0;
     double rangeStartKm = 0.0;
@@ -200,13 +202,56 @@ struct OdimSweep {
     // from north. a1gate is a RANGE index (first radiated gate) and must
     // never offset azimuths (it rotated whole sweeps by 100+ degrees).
     std::vector<double> rayAzimuthDegrees;
-    // Per-ray gate values in physical units; NaN marks nodata (missing).
-    // undetect (below threshold) is tracked separately per gate.
-    std::vector<double> values;
-    std::vector<char> belowThreshold;
+    // Codes exactly as stored by the writer. nodata/undetect stay in the same
+    // integer domain so sentinel detection does not depend on float rounding.
+    std::vector<std::int32_t> rawCodes;
+    double gain = 1.0;
+    double offset = 0.0;
+    double nodata = 255.0;
+    double undetect = 0.0;
     // Folding Nyquist (m/s) from the dataset how/NI attribute. 0 when the
     // writer omits it: rays then fall back to the panel Nyquist downstream.
     double nyquistMetersPerSecond = 0.0;
+};
+
+// Per-dataset geometry shared by every dataN moment (ODIM puts where/nrays,
+// where/nbins and how/startazA on the dataset, not on each moment).
+struct OdimDatasetGeometry {
+    double elevationDegrees = 0.0;
+    double rangeStartKm = 0.0;
+    double rangeScaleM = 0.0;
+    std::size_t rayCount = 0;
+    std::size_t gateCount = 0;
+    std::vector<double> rayAzimuthDegrees;
+    double nyquistMetersPerSecond = 0.0;
+};
+
+// dataN/what metadata, scanned once per dataset instead of once per moment.
+struct OdimMomentMeta {
+    int dataIndex = 0;
+    std::string quantity;
+    double gain = 1.0;
+    double offset = 0.0;
+    double nodata = 255.0;
+    double undetect = 0.0;
+};
+
+struct OdimElevation {
+    double elevation = 0.0;
+    OdimSweep reflectivity;
+    bool hasReflectivity = false;
+    OdimSweep velocity;
+    bool hasVelocity = false;
+    // Dual-pol moments keyed by ProductKind index, and only populated when the
+    // dataset actually carried that moment. Absence is preserved: no field is
+    // created for a missing moment.
+    std::array<OdimSweep, kProductCount> dualPol;
+    std::array<bool, kProductCount> hasDualPol{};
+};
+
+struct OdimReadResult {
+    std::vector<OdimElevation> elevations;
+    std::size_t rejectedBlocks = 0;
 };
 
 // Attribute array reader: ODIM writers store per-ray startazA/stopazA as
@@ -282,7 +327,9 @@ std::size_t nearestRayForAzimuth(const OdimSweep& sweep, const double azimuth) {
     return best;
 }
 
-bool readMomentSweep(const hid_t dataset, const char* moment, OdimSweep* sweep) {
+// Reads where/{elangle,nbins,nrays,rstart,rscale} and how/{startazA,stopazA,NI}
+// once per dataset. Every moment in the dataset shares this geometry.
+bool readOdimGeometry(const hid_t dataset, OdimDatasetGeometry* geometry) {
     double elevation = 0.0;
     double nbins = 0.0;
     double nrays = 0.0;
@@ -307,9 +354,66 @@ bool readMomentSweep(const hid_t dataset, const char* moment, OdimSweep* sweep) 
     if (!std::isfinite(rscale) || rscale <= 0.0 || rscale > 5000.0) return false;
     const auto rays = static_cast<std::size_t>(nrays);
     const auto gates = static_cast<std::size_t>(nbins);
-    // Find the dataN group carrying the requested quantity.
-    // Note: data groups are not guaranteed contiguous (data1+data3 with no
-    // data2 happens in the wild), so a missing group is skipped, not a stop.
+    geometry->elevationDegrees = elevation;
+    geometry->rangeStartKm = rstart;
+    geometry->rangeScaleM = rscale;
+    geometry->rayCount = rays;
+    geometry->gateCount = gates;
+    // Ray azimuths: per-ray startazA/stopazA arrays when the writer provides
+    // them (DWD does), scalar startazA + uniform step, else uniform from north
+    // (ODIM default for a missing how group).
+    geometry->rayAzimuthDegrees.assign(rays, 0.0);
+    const double uniformStep = 360.0 / static_cast<double>(rays);
+    {
+        H5Handle how = openGroup(dataset, "how");
+        std::vector<double> startAz;
+        std::vector<double> stopAz;
+        double scalarStart = 0.0;
+        bool haveScalarStart = false;
+        if (how.valid()) {
+            readAttrDoubleArray(how.id, "startazA", rays, &startAz);
+            readAttrDoubleArray(how.id, "stopazA", rays, &stopAz);
+            haveScalarStart = readAttrDouble(how.id, "startazA", &scalarStart);
+            // Folding Nyquist for the velocity moment on this scan.
+            // Single-PRF C-band scans run as low as ~6 m/s; unfolding
+            // those at a 25 m/s panel default leaves fold boundaries in
+            // the grid, and fold boundaries pass meso gates at close
+            // range (HRGOL: NI 6.1, phantom MESO at 18 km).
+            double ni = 0.0;
+            if (readAttrDouble(how.id, "NI", &ni) && std::isfinite(ni) && ni > 0.0 &&
+                ni < 100.0) {
+                geometry->nyquistMetersPerSecond = ni;
+            }
+        }
+        for (std::size_t ray = 0; ray < rays; ++ray) {
+            double azimuth = 0.0;
+            if (!startAz.empty()) {
+                azimuth = startAz[ray];
+                if (!stopAz.empty()) {
+                    // Wrap-aware midpoint: a 359.5->0.5 ray centers on 0, not 180.
+                    double half = stopAz[ray] - startAz[ray];
+                    half = std::fmod(half + 540.0, 360.0) - 180.0;
+                    azimuth = startAz[ray] + half * 0.5;
+                }
+            } else if (haveScalarStart) {
+                azimuth = scalarStart + static_cast<double>(ray) * uniformStep;
+            } else {
+                azimuth = static_cast<double>(ray) * uniformStep;
+            }
+            if (!std::isfinite(azimuth)) {
+                azimuth = static_cast<double>(ray) * uniformStep;
+            }
+            geometry->rayAzimuthDegrees[ray] = wrapAzimuth(azimuth);
+        }
+    }
+    return true;
+}
+
+// Scans data1..dataN once per dataset. Groups are not guaranteed contiguous
+// (data1+data3 with no data2 happens in the wild), so a missing group is
+// skipped, not a stop.
+std::vector<OdimMomentMeta> indexOdimMoments(const hid_t dataset) {
+    std::vector<OdimMomentMeta> moments;
     for (int dataIndex = 1; dataIndex <= kMaxDataGroups; ++dataIndex) {
         char groupName[16];
         snprintf(groupName, sizeof(groupName), "data%d", dataIndex);
@@ -317,107 +421,79 @@ bool readMomentSweep(const hid_t dataset, const char* moment, OdimSweep* sweep) 
         if (!dataGroup.valid()) continue;
         H5Handle what = openGroup(dataGroup.id, "what");
         if (!what.valid()) continue;
-        std::string quantity;
-        if (!readAttrString(what.id, "quantity", &quantity) || quantity != moment) continue;
-        double gain = 1.0;
-        double offset = 0.0;
-        double nodata = 255.0;
-        double undetect = 0.0;
-        readAttrDouble(what.id, "gain", &gain);
-        readAttrDouble(what.id, "offset", &offset);
-        readAttrDouble(what.id, "nodata", &nodata);
-        readAttrDouble(what.id, "undetect", &undetect);
-        if (!std::isfinite(gain) || gain == 0.0 || !std::isfinite(offset)) continue;
-        if (H5Lexists(dataGroup.id, "data", H5P_DEFAULT) <= 0) continue;
-        H5Handle data;
-        data.id = H5Dopen2(dataGroup.id, "data", H5P_DEFAULT);
-        data.close = H5Dclose;
-        if (!data.valid()) continue;
-        H5Handle space;
-        space.id = H5Dget_space(data.id);
-        space.close = H5Sclose;
-        if (!space.valid() || H5Sget_simple_extent_ndims(space.id) != 2) continue;
-        hsize_t dims[2] = {0, 0};
-        if (H5Sget_simple_extent_dims(space.id, dims, nullptr) < 0) continue;
-        if (dims[0] != rays || dims[1] != gates) continue;
-        H5Handle fileType;
-        fileType.id = H5Dget_type(data.id);
-        fileType.close = H5Tclose;
-        if (!fileType.valid() || H5Tget_class(fileType.id) != H5T_INTEGER) continue;
-        const std::size_t count = rays * gates;
-        // Read through the widest signed integer, then compare in doubles.
-        std::vector<long long> raw(count, 0);
-        if (H5Dread(data.id, H5T_NATIVE_LLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT, raw.data()) < 0) {
+        OdimMomentMeta meta;
+        meta.dataIndex = dataIndex;
+        if (!readAttrString(what.id, "quantity", &meta.quantity)) continue;
+        readAttrDouble(what.id, "gain", &meta.gain);
+        readAttrDouble(what.id, "offset", &meta.offset);
+        readAttrDouble(what.id, "nodata", &meta.nodata);
+        readAttrDouble(what.id, "undetect", &meta.undetect);
+        if (!std::isfinite(meta.gain) || meta.gain == 0.0 || !std::isfinite(meta.offset) ||
+            !std::isfinite(meta.nodata) || !std::isfinite(meta.undetect)) {
             continue;
         }
-        sweep->elevationDegrees = elevation;
-        sweep->rangeStartKm = rstart;
-        sweep->rangeScaleM = rscale;
-        // Ray azimuths: per-ray startazA/stopazA arrays when the writer
-        // provides them (DWD does), scalar startazA + uniform step, else
-        // uniform from north (ODIM default for a missing how group).
-        sweep->rayAzimuthDegrees.assign(rays, 0.0);
-        const double uniformStep = 360.0 / static_cast<double>(rays);
-        {
-            H5Handle how = openGroup(dataset, "how");
-            std::vector<double> startAz;
-            std::vector<double> stopAz;
-            double scalarStart = 0.0;
-            bool haveScalarStart = false;
-            if (how.valid()) {
-                readAttrDoubleArray(how.id, "startazA", rays, &startAz);
-                readAttrDoubleArray(how.id, "stopazA", rays, &stopAz);
-                haveScalarStart = readAttrDouble(how.id, "startazA", &scalarStart);
-                // Folding Nyquist for the velocity moment on this scan.
-                // Single-PRF C-band scans run as low as ~6 m/s; unfolding
-                // those at a 25 m/s panel default leaves fold boundaries in
-                // the grid, and fold boundaries pass meso gates at close
-                // range (HRGOL: NI 6.1, phantom MESO at 18 km).
-                double ni = 0.0;
-                if (readAttrDouble(how.id, "NI", &ni) && std::isfinite(ni) && ni > 0.0 &&
-                    ni < 100.0) {
-                    sweep->nyquistMetersPerSecond = ni;
-                }
-            }
-            for (std::size_t ray = 0; ray < rays; ++ray) {
-                double azimuth = 0.0;
-                if (!startAz.empty()) {
-                    azimuth = startAz[ray];
-                    if (!stopAz.empty()) {
-                        // Wrap-aware midpoint: a 359.5->0.5 ray centers on 0, not 180.
-                        double half = stopAz[ray] - startAz[ray];
-                        half = std::fmod(half + 540.0, 360.0) - 180.0;
-                        azimuth = startAz[ray] + half * 0.5;
-                    }
-                } else if (haveScalarStart) {
-                    azimuth = scalarStart + static_cast<double>(ray) * uniformStep;
-                } else {
-                    azimuth = static_cast<double>(ray) * uniformStep;
-                }
-                if (!std::isfinite(azimuth)) {
-                    azimuth = static_cast<double>(ray) * uniformStep;
-                }
-                sweep->rayAzimuthDegrees[ray] = wrapAzimuth(azimuth);
-            }
-        }
-        sweep->rayCount = rays;
-        sweep->gateCount = gates;
-        sweep->values.resize(count);
-        sweep->belowThreshold.assign(count, 0);
-        for (std::size_t i = 0; i < count; ++i) {
-            const double rawValue = static_cast<double>(raw[i]);
-            if (rawValue == nodata) {
-                sweep->values[i] = std::numeric_limits<double>::quiet_NaN();
-            } else if (rawValue == undetect) {
-                sweep->values[i] = 0.0;
-                sweep->belowThreshold[i] = 1;
-            } else {
-                sweep->values[i] = rawValue * gain + offset;
-            }
-        }
-        return true;
+        moments.push_back(std::move(meta));
     }
-    return false;
+    return moments;
+}
+
+bool readMomentSweep(const hid_t dataset, const std::vector<OdimMomentMeta>& moments,
+                     const OdimDatasetGeometry& geometry, const char* moment, OdimSweep* sweep) {
+    const OdimMomentMeta* meta = nullptr;
+    for (const auto& candidate : moments) {
+        if (candidate.quantity == moment) {
+            meta = &candidate;
+            break;
+        }
+    }
+    if (meta == nullptr) return false;
+    char groupName[16];
+    snprintf(groupName, sizeof(groupName), "data%d", meta->dataIndex);
+    H5Handle dataGroup = openGroup(dataset, groupName);
+    if (!dataGroup.valid()) return false;
+    if (H5Lexists(dataGroup.id, "data", H5P_DEFAULT) <= 0) return false;
+    H5Handle data;
+    data.id = H5Dopen2(dataGroup.id, "data", H5P_DEFAULT);
+    data.close = H5Dclose;
+    if (!data.valid()) return false;
+    H5Handle space;
+    space.id = H5Dget_space(data.id);
+    space.close = H5Sclose;
+    if (!space.valid() || H5Sget_simple_extent_ndims(space.id) != 2) return false;
+    hsize_t dims[2] = {0, 0};
+    if (H5Sget_simple_extent_dims(space.id, dims, nullptr) < 0) return false;
+    if (dims[0] != geometry.rayCount || dims[1] != geometry.gateCount) return false;
+    H5Handle fileType;
+    fileType.id = H5Dget_type(data.id);
+    fileType.close = H5Tclose;
+    if (!fileType.valid() || H5Tget_class(fileType.id) != H5T_INTEGER) return false;
+    const auto typeSize = H5Tget_size(fileType.id);
+    const auto typeSign = H5Tget_sign(fileType.id);
+    // Raw codes stage as int32: signed <=32-bit and unsigned <=16-bit convert
+    // losslessly. Wider unsigned data could exceed the staging range, so fail
+    // closed instead of silently wrapping.
+    if (typeSize == 0 || typeSize > 4 || typeSign == H5T_SGN_ERROR ||
+        (typeSign == H5T_SGN_NONE && typeSize > 2)) {
+        return false;
+    }
+    const std::size_t count = geometry.rayCount * geometry.gateCount;
+    std::vector<std::int32_t> raw(count, 0);
+    if (H5Dread(data.id, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, raw.data()) < 0) {
+        return false;
+    }
+    sweep->elevationDegrees = geometry.elevationDegrees;
+    sweep->rangeStartKm = geometry.rangeStartKm;
+    sweep->rangeScaleM = geometry.rangeScaleM;
+    sweep->rayCount = geometry.rayCount;
+    sweep->gateCount = geometry.gateCount;
+    sweep->rayAzimuthDegrees = geometry.rayAzimuthDegrees;
+    sweep->nyquistMetersPerSecond = geometry.nyquistMetersPerSecond;
+    sweep->rawCodes = std::move(raw);
+    sweep->gain = meta->gain;
+    sweep->offset = meta->offset;
+    sweep->nodata = meta->nodata;
+    sweep->undetect = meta->undetect;
+    return true;
 }
 
 std::uint16_t packGate(const double value, const bool belowThreshold, const float scale,
@@ -430,31 +506,24 @@ std::uint16_t packGate(const double value, const bool belowThreshold, const floa
     return static_cast<std::uint16_t>(encoded);
 }
 
-#endif  // CAPPEDWEATHER_HAS_HDF5
-
-}  // namespace
-
-bool odimReaderAvailable() {
-#ifdef CAPPEDWEATHER_HAS_HDF5
-    return true;
-#else
-    return false;
-#endif
+// Converts one staged raw code with its dataset calibration into the shared
+// 16-bit gate convention.
+std::uint16_t encodedSweepGate(const OdimSweep& sweep, const std::size_t flat, const float scale,
+                               const float offset) {
+    const double raw = static_cast<double>(sweep.rawCodes[flat]);
+    if (raw == sweep.nodata) return kEncodedMissing;
+    if (raw == sweep.undetect) return kEncodedBelowThreshold;
+    return packGate(raw * sweep.gain + sweep.offset, false, scale, offset);
 }
 
-std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes, std::string radarId,
-                                         std::string* error) {
-#ifdef CAPPEDWEATHER_HAS_HDF5
-    // Shared process-wide HDF5 lock (see core/hdf5_serial.hpp): a separate
-    // ODIM-only mutex is not enough because GLM netCDF-4 reads enter the
-    // same non-threadsafe hdf5.dll from another pool.
+// HDF5 phase only: opens the in-memory volume, reads where/how geometry once
+// per dataset and stages raw integer gate codes plus calibration. No gate is
+// unpacked or packed here. The lock is constructed before every H5Handle so
+// all handles are destroyed and the file closed before it is released.
+std::optional<OdimReadResult> readOdimElevations(const std::span<const std::byte> bytes,
+                                                 std::string* error) {
     const Hdf5SerialLock hdf5Lock;
     (void)hdf5Lock;
-    DecodedChunk chunk;
-    chunk.radarId = std::move(radarId);
-    // ODIM sentinel order is the reverse of Message 31: 0 = missing (nodata),
-    // 1 = below threshold (undetect). packGate() writes exactly those codes.
-    chunk.momentEncoding = MomentEncoding::Odim;
     if (!hasHdf5Signature(bytes)) {
         if (error != nullptr) *error = "not an HDF5 file (bad signature)";
         return std::nullopt;
@@ -482,59 +551,44 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
         if (error != nullptr) *error = "HDF5 file open failed (not a readable container?)";
         return std::nullopt;
     }
-    struct ElevationData {
-        double elevation = 0.0;
-        OdimSweep reflectivity;
-        bool hasReflectivity = false;
-        OdimSweep velocity;
-        bool hasVelocity = false;
-        // Dual-pol moments keyed by ProductKind index (ZDR/CC/PHI only), and
-        // only populated when the dataset actually carried that moment.
-        // Absence is preserved: no field is created for a missing moment.
-        std::array<OdimSweep, kProductCount> dualPol;
-        std::array<bool, kProductCount> hasDualPol{};
-    };
-    // Preferred geometry sweep for an elevation: a base moment first, then any
-    // dual-pol moment (DWD publishes one moment per object).
-    const auto geometrySweep = [](const ElevationData& elevation) -> const OdimSweep* {
-        if (elevation.hasReflectivity) return &elevation.reflectivity;
-        if (elevation.hasVelocity) return &elevation.velocity;
-        for (const auto& moment : kDualPolMoments) {
-            const auto index = static_cast<std::size_t>(moment.kind);
-            if (elevation.hasDualPol[index]) return &elevation.dualPol[index];
-        }
-        return nullptr;
-    };
-    std::vector<ElevationData> elevations;
+
+    OdimReadResult result;
     // datasetN groups; bail out past the cap rather than looping forever.
     for (int datasetIndex = 1; datasetIndex <= static_cast<int>(kMaxElevations); ++datasetIndex) {
         char groupName[16];
         snprintf(groupName, sizeof(groupName), "dataset%d", datasetIndex);
         H5Handle dataset = openGroup(file.id, groupName);
         if (!dataset.valid()) break;
-        ElevationData elevation;
+        OdimDatasetGeometry geometry;
+        if (!readOdimGeometry(dataset.id, &geometry)) {
+            ++result.rejectedBlocks;
+            continue;
+        }
+        const auto moments = indexOdimMoments(dataset.id);
+        OdimElevation elevation;
         OdimSweep dbzh;
         OdimSweep th;
         OdimSweep vradh;
-        const bool hasDbzh = readMomentSweep(dataset.id, "DBZH", &dbzh);
-        const bool hasTh = !hasDbzh && readMomentSweep(dataset.id, "TH", &th);
-        const bool hasVradh = readMomentSweep(dataset.id, "VRADH", &vradh);
+        const bool hasDbzh = readMomentSweep(dataset.id, moments, geometry, "DBZH", &dbzh);
+        const bool hasTh = !hasDbzh && readMomentSweep(dataset.id, moments, geometry, "TH", &th);
+        const bool hasVradh = readMomentSweep(dataset.id, moments, geometry, "VRADH", &vradh);
         bool hasAnyMoment = hasDbzh || hasTh || hasVradh;
         for (const auto& moment : kDualPolMoments) {
             const auto index = static_cast<std::size_t>(moment.kind);
             // Prefer the corrected/filtered identifier over the U-prefixed
             // unfiltered one when a writer publishes both.
             const bool found =
-                readMomentSweep(dataset.id, moment.quantity, &elevation.dualPol[index]) ||
+                readMomentSweep(dataset.id, moments, geometry, moment.quantity,
+                                &elevation.dualPol[index]) ||
                 (moment.unfilteredQuantity != nullptr &&
-                 readMomentSweep(dataset.id, moment.unfilteredQuantity,
+                 readMomentSweep(dataset.id, moments, geometry, moment.unfilteredQuantity,
                                  &elevation.dualPol[index]));
             if (!found) continue;
             elevation.hasDualPol[index] = true;
             hasAnyMoment = true;
         }
         if (!hasAnyMoment) {
-            ++chunk.rejectedBlocks;
+            ++result.rejectedBlocks;
             continue;
         }
         if (hasDbzh || hasTh) {
@@ -547,9 +601,38 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
         }
         // A dual-pol-only sweep (DWD publishes one moment per object) is still
         // a real sweep and carries the same where/how grid.
-        elevation.elevation = geometrySweep(elevation)->elevationDegrees;
-        elevations.push_back(std::move(elevation));
+        elevation.elevation = geometry.elevationDegrees;
+        result.elevations.push_back(std::move(elevation));
     }
+    return result;
+}
+
+#endif  // CAPPEDWEATHER_HAS_HDF5
+
+}  // namespace
+
+bool odimReaderAvailable() {
+#ifdef CAPPEDWEATHER_HAS_HDF5
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes, std::string radarId,
+                                         std::string* error) {
+#ifdef CAPPEDWEATHER_HAS_HDF5
+    DecodedChunk chunk;
+    chunk.radarId = std::move(radarId);
+    // ODIM sentinel order is the reverse of Message 31: 0 = missing (nodata),
+    // 1 = below threshold (undetect). packGate() writes exactly those codes.
+    chunk.momentEncoding = MomentEncoding::Odim;
+    auto decoded = readOdimElevations(bytes, error);
+    if (!decoded.has_value()) {
+        return std::nullopt;
+    }
+    chunk.rejectedBlocks = decoded->rejectedBlocks;
+    auto& elevations = decoded->elevations;
     if (elevations.empty()) {
         if (error != nullptr) {
             *error = "no readable ODIM elevations (need DBZH/TH/VRADH or ZDR/RHOHV/PHIDP "
@@ -557,8 +640,19 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
         }
         return std::nullopt;
     }
-    std::sort(elevations.begin(), elevations.end(), [](const ElevationData& a, const ElevationData& b) {
-        // Defensive guard: readMomentSweep() rejects non-finite elevations, but
+    // Preferred geometry sweep for an elevation: a base moment first, then any
+    // dual-pol moment (DWD publishes one moment per object).
+    const auto geometrySweep = [](const OdimElevation& elevation) -> const OdimSweep* {
+        if (elevation.hasReflectivity) return &elevation.reflectivity;
+        if (elevation.hasVelocity) return &elevation.velocity;
+        for (const auto& moment : kDualPolMoments) {
+            const auto index = static_cast<std::size_t>(moment.kind);
+            if (elevation.hasDualPol[index]) return &elevation.dualPol[index];
+        }
+        return nullptr;
+    };
+    std::sort(elevations.begin(), elevations.end(), [](const OdimElevation& a, const OdimElevation& b) {
+        // Defensive guard: readOdimGeometry() rejects non-finite elevations, but
         // a NaN comparator would violate strict weak ordering (std::sort UB).
         const bool aFinite = std::isfinite(a.elevation);
         const bool bFinite = std::isfinite(b.elevation);
@@ -600,8 +694,8 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                 field.reserve(gates);
                 for (std::size_t gate = 0; gate < gates; ++gate) {
                     const std::size_t flat = ray * sweep.gateCount + gate;
-                    field.push_back(packGate(sweep.values[flat], sweep.belowThreshold[flat] != 0,
-                                             kReflectivityScale, kReflectivityOffset));
+                    field.push_back(encodedSweepGate(sweep, flat, kReflectivityScale,
+                                                     kReflectivityOffset));
                 }
                 decoded.firstGateByProduct[reflectivityIndex] =
                     static_cast<std::int16_t>(std::clamp(std::llround(sweep.rangeStartKm * 1000.0),
@@ -635,8 +729,7 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                     }
                     const std::size_t flat =
                         velocityRay * sweep.gateCount + static_cast<std::size_t>(source);
-                    field.push_back(packGate(sweep.values[flat], sweep.belowThreshold[flat] != 0,
-                                             kVelocityScale, kVelocityOffset));
+                    field.push_back(encodedSweepGate(sweep, flat, kVelocityScale, kVelocityOffset));
                 }
                 decoded.firstGateByProduct[velocityIndex] = firstGateMeters;
                 decoded.gateSpacingByProduct[velocityIndex] = spacingMeters;
@@ -664,8 +757,7 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                             continue;
                         }
                         const std::size_t flat = ray * sweep.gateCount + gate;
-                        field.push_back(packGate(sweep.values[flat], sweep.belowThreshold[flat] != 0,
-                                                 moment.scale, moment.offset));
+                        field.push_back(encodedSweepGate(sweep, flat, moment.scale, moment.offset));
                     }
                 } else {
                     const auto sourceRay = nearestRayForAzimuth(sweep, azimuth);
@@ -683,8 +775,7 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                         }
                         const std::size_t flat = sourceRay * sweep.gateCount +
                                                  static_cast<std::size_t>(source);
-                        field.push_back(packGate(sweep.values[flat], sweep.belowThreshold[flat] != 0,
-                                                 moment.scale, moment.offset));
+                        field.push_back(encodedSweepGate(sweep, flat, moment.scale, moment.offset));
                     }
                 }
                 decoded.firstGateByProduct[productIndex] = static_cast<std::int16_t>(
