@@ -218,24 +218,56 @@ TEST_CMD_RE = re.compile(
     r"(?<![\w.-])(?:\./)?(?:[\w.-]+/)*"
     r"(?:cappedweather_[a-z0-9_]*tests|ctest|run_m5_suite\.py|m5_verify\.py)\b"
 )
-PIPEFAIL_RE = re.compile(r"pipefail")
+PIPEFAIL_RE = re.compile(
+    r"(?:^|[;&|]\s*)\s*set\s+(?:-[A-Za-z]+\s+)*(?:-o\s+)?pipefail(?:\s|$)"
+)
 PIPE_STATUS_RE = re.compile(r"\$\?")
+PIPESTATUS_RE = re.compile(r"\$\{?PIPESTATUS\[0\]\}?")
 RUN_PREFIX_RE = re.compile(r"^\s*(?:-\s+)?run:\s*")
 
 
+def _strip_run_prefix(line: str) -> str:
+    return RUN_PREFIX_RE.sub("", line)
+
+
 def _scrub_quotes(line: str) -> str:
-    """Blank quoted strings so literal test names in arguments are not commands."""
-    scrubbed = re.sub(r"'[^']*'", "''", line)
-    return re.sub(r'"[^"]*"', '""', scrubbed)
+    """Blank quoted strings (preserving columns) so literal names are not commands."""
+    line = re.sub(r"'[^']*'", lambda match: "'" + " " * (len(match.group(0)) - 2) + "'", line)
+    return re.sub(r'"[^"]*"', lambda match: '"' + " " * (len(match.group(0)) - 2) + '"', line)
 
 
 def _match_test_command(line: str) -> re.Match[str] | None:
-    return TEST_CMD_RE.search(RUN_PREFIX_RE.sub("", _scrub_quotes(line)))
+    return TEST_CMD_RE.search(_strip_run_prefix(_scrub_quotes(line)))
 
 
 def _single_pipe(line: str) -> bool:
     """True when the line contains a shell pipe (not ||, not inside a string)."""
     return "|" in _scrub_quotes(line).replace("||", "")
+
+
+def _pipefail_before(lines: list[str], index: int, start: int, command_pos: int) -> bool:
+    """True when `set ... pipefail` runs before this pipeline in the same shell block."""
+    for k in range(start - 1, index):
+        if lines[k].lstrip().startswith("#"):
+            continue
+        if PIPEFAIL_RE.search(_strip_run_prefix(lines[k])):
+            return True
+    command_line = _strip_run_prefix(_scrub_quotes(lines[index]))
+    return any(match.start() < command_pos for match in PIPEFAIL_RE.finditer(command_line))
+
+
+def _status_read_after(lines: list[str], index: int, end: int,
+                       pattern: re.Pattern[str]) -> str:
+    if pattern.search(_strip_run_prefix(lines[index])):
+        return f"{index + 1}: {lines[index].strip()}"
+    for j in range(index + 1, min(index + 4, end)):
+        stripped = lines[j].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if pattern.search(lines[j]):
+            return f"{j + 1}: {lines[j].strip()}"
+        break
+    return ""
 
 
 def _workflow_run_blocks(lines: list[str]) -> list[tuple[int, int]]:
@@ -282,28 +314,20 @@ def gate_exitcode(root: Path) -> tuple[list[Finding], int]:
         blocks = _workflow_run_blocks(lines) if is_workflow else [(1, len(lines))]
 
         for start, end in blocks:
-            block_has_pipefail = any(
-                PIPEFAIL_RE.search(lines[k - 1]) for k in range(start, end + 1)
-            )
             for idx in range(start - 1, end):
                 line = lines[idx]
                 if line.lstrip().startswith("#"):
                     continue
-                if not _match_test_command(line) or not _single_pipe(line):
+                command = _match_test_command(line)
+                if not command or not _single_pipe(line):
                     continue
-                if "PIPESTATUS" in line:
+                # `pipefail` must be set in this shell before the pipeline, and
+                # `${PIPESTATUS[0]}` must name the test stage, not another one.
+                pipefail_before = _pipefail_before(lines, idx, start, command.start())
+                pipestatus_read = _status_read_after(lines, idx, end, PIPESTATUS_RE)
+                if pipefail_before or pipestatus_read:
                     continue
-                status_read = ""
-                if PIPE_STATUS_RE.search(line):
-                    status_read = f"{idx + 1}: {line.strip()}"
-                else:
-                    for j in range(idx + 1, min(idx + 4, len(lines))):
-                        nxt = lines[j].strip()
-                        if not nxt or nxt.startswith("#"):
-                            continue
-                        if PIPE_STATUS_RE.search(nxt):
-                            status_read = f"{j + 1}: {lines[j].strip()}"
-                        break
+                status_read = _status_read_after(lines, idx, end, PIPE_STATUS_RE)
                 if status_read:
                     findings.append(
                         Finding(
@@ -317,17 +341,6 @@ def gate_exitcode(root: Path) -> tuple[list[Finding], int]:
                             text=line,
                         )
                     )
-                    continue
-                # `${PIPESTATUS[0]}` keeps the test's own status and is the
-                # approved way to inspect a piped run (bash only).
-                if any(
-                    "PIPESTATUS" in lines[k]
-                    for k in range(idx + 1, min(idx + 4, len(lines)))
-                ):
-                    continue
-                # `pipefail` only protects the shell that sets it: the same
-                # `run:` block/line, never another step in the same file.
-                if block_has_pipefail or PIPEFAIL_RE.search(line):
                     continue
                 findings.append(
                     Finding(
