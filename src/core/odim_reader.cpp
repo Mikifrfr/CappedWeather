@@ -305,6 +305,18 @@ double wrapAzimuth(double degrees) {
     return wrapped;
 }
 
+// ODIM <= 2.3 writes where/rstart in km; ODIM_H5/V2_4 switched to metres.
+bool odimRstartInMeters(const std::string& conventions) {
+    const auto marker = conventions.find("ODIM_H5/V");
+    if (marker == std::string::npos) return false;
+    int major = 0;
+    int minor = 0;
+    if (std::sscanf(conventions.c_str() + marker, "ODIM_H5/V%d_%d", &major, &minor) != 2) {
+        return false;
+    }
+    return major > 2 || (major == 2 && minor >= 4);
+}
+
 // True when two sweeps describe the same ray grid (same count and per-ray
 // centres). A matching grid maps ray-by-ray, avoiding the O(rays^2) search.
 bool sameRayGrid(const OdimSweep& a, const OdimSweep& b) {
@@ -350,7 +362,8 @@ std::optional<std::size_t> nearestRayForAzimuth(const OdimSweep& sweep, const do
 // Reads where/{elangle,nbins,nrays,rstart,rscale} and how/{startazA,stopazA,NI}
 // once per dataset. Dataset-level how attributes win; root-level /how is the
 // spec-legal fallback for writers that keep the azimuth arrays there.
-bool readOdimGeometry(const hid_t file, const hid_t dataset, OdimDatasetGeometry* geometry) {
+bool readOdimGeometry(const hid_t file, const hid_t dataset, const bool rstartInMeters,
+                      OdimDatasetGeometry* geometry) {
     double elevation = 0.0;
     double nbins = 0.0;
     double nrays = 0.0;
@@ -371,7 +384,9 @@ bool readOdimGeometry(const hid_t file, const hid_t dataset, OdimDatasetGeometry
         nrays > static_cast<double>(kMaxRays)) {
         return false;
     }
-    if (!std::isfinite(rstart) || rstart < -100000.0 || rstart > 100000.0) return false;
+    if (!std::isfinite(rstart)) return false;
+    if (rstartInMeters) rstart /= 1000.0;
+    if (rstart < -100.0 || rstart > 1000.0) return false; // km
     if (!std::isfinite(rscale) || rscale <= 0.0 || rscale > 5000.0) return false;
     const auto rays = static_cast<std::size_t>(nrays);
     const auto gates = static_cast<std::size_t>(nbins);
@@ -585,6 +600,10 @@ std::optional<OdimReadResult> readOdimElevations(const std::span<const std::byte
     }
 
     OdimReadResult result;
+    // File-level Conventions decide the where/rstart unit (V2_4 = metres).
+    std::string conventions;
+    readAttrString(file.id, "Conventions", &conventions);
+    const bool rstartInMeters = odimRstartInMeters(conventions);
     // datasetN groups; bail out past the cap rather than looping forever.
     for (int datasetIndex = 1; datasetIndex <= static_cast<int>(kMaxElevations); ++datasetIndex) {
         char groupName[16];
@@ -592,7 +611,7 @@ std::optional<OdimReadResult> readOdimElevations(const std::span<const std::byte
         H5Handle dataset = openGroup(file.id, groupName);
         if (!dataset.valid()) break;
         OdimDatasetGeometry geometry;
-        if (!readOdimGeometry(file.id, dataset.id, &geometry)) {
+        if (!readOdimGeometry(file.id, dataset.id, rstartInMeters, &geometry)) {
             ++result.rejectedBlocks;
             continue;
         }
