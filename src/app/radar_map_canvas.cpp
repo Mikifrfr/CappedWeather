@@ -1760,6 +1760,13 @@ void RadarMapCanvas::setVelocityProcessing(VelocityProcessingOptions options) {
     // so a nyquist change must recompute markers too.
     invalidateLightningFusion();
     invalidateOverlay();
+    // 3D velocity is packed from the processed field; a mode/nyquist change
+    // invalidates the cached brick just like a new volume does.
+    if (volume3d_ && product_ == ProductKind::Velocity) {
+        brick_.reset();
+        brickChunk_.reset();
+        rebuildVolumeRender();
+    }
     update();
 }
 
@@ -1782,6 +1789,13 @@ void RadarMapCanvas::refreshVelocityProcessing() {
             guard->processedVelocity_ = processed;
             guard->velocityBuildPending_ = false;
             guard->invalidateOverlay();
+            // The 3D brick packs the same gates. Drop any raw-velocity brick
+            // and rebuild now that the processed field is available.
+            if (guard->volume3d_ && guard->product_ == ProductKind::Velocity) {
+                guard->brick_.reset();
+                guard->brickChunk_.reset();
+                guard->rebuildVolumeRender();
+            }
             guard->update();
         }, Qt::QueuedConnection);
     });
@@ -5786,6 +5800,40 @@ bool sameVolume3dBox(const RadarMapCanvas::Volume3dBox& a,
            std::fabs(a.halfExtentMeters - b.halfExtentMeters) < 1.0;
 }
 
+// buildVolumeBrick() consumes packed gates, so the 3D velocity brick needs a
+// private copy of the chunk with the processed (dealiased / storm-relative)
+// values re-encoded through the ray's own scale/offset. NaN is a hole, not a
+// value: both sentinel conventions treat 0/1 as "no measurement", and every
+// real gate is clamped to the 16-bit span. The source chunk is never mutated.
+std::shared_ptr<const DecodedChunk> processedVelocityChunk(
+    const std::shared_ptr<const DecodedChunk>& chunk,
+    const std::shared_ptr<const ProcessedVelocity>& processed) {
+    if (!chunk || !processed || processed->size() != chunk->rays.size()) return chunk;
+    auto copy = std::make_shared<DecodedChunk>(*chunk);
+    const auto velocityIndex = static_cast<std::size_t>(ProductKind::Velocity);
+    for (std::size_t rayIndex = 0; rayIndex < copy->rays.size(); ++rayIndex) {
+        auto& ray = copy->rays[rayIndex];
+        auto& encoded = ray.fields[velocityIndex];
+        if (encoded.empty()) continue;
+        const auto& values = (*processed)[rayIndex];
+        if (values.size() != encoded.size()) continue;
+        const float scale = ray.scaleByProduct[velocityIndex];
+        const float offset = ray.offsetByProduct[velocityIndex];
+        if (!std::isfinite(scale) || scale <= 0.0F || !std::isfinite(offset)) continue;
+        for (std::size_t gate = 0; gate < encoded.size(); ++gate) {
+            const float value = values[gate];
+            if (!std::isfinite(value)) {
+                encoded[gate] = 1;
+                continue;
+            }
+            const double code =
+                std::round(static_cast<double>(value) * scale + static_cast<double>(offset));
+            encoded[gate] = static_cast<std::uint16_t>(std::clamp(code, 2.0, 65534.0));
+        }
+    }
+    return copy;
+}
+
 } // namespace
 
 void RadarMapCanvas::rebuildVolumeRender() {
@@ -5824,11 +5872,22 @@ void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
     const bool useGpu = volumeBackend_ == VolumeBackend::Gpu ||
                         (volumeBackend_ == VolumeBackend::Auto && !volumeGpuFailed_ &&
                          !volumeGpuDisabledByEnv());
+    // 3D velocity must march the same processed gates as the 2D overlay, not
+    // the raw folded codes. If processing is still in flight, supersede any
+    // raw-brick request and wait for the completion callback to rebuild.
+    const bool processed3dVelocity = product == ProductKind::Velocity &&
+                                     velocityOptions_.mode != VelocityProcessingMode::Native;
+    const auto processedVelocity = processed3dVelocity ? processedVelocity_ : nullptr;
+    if (processed3dVelocity && !processedVelocity) {
+        if (!velocityBuildPending_) refreshVelocityProcessing();
+        return;
+    }
     const QPointer<RadarMapCanvas> guard(this);
     QThreadPool::globalInstance()->start(
         [guard, requestId, requestToken, chunk, product, palette, customPalette, opacity, brick,
          brickChunk, brickProduct, box, cachedBox, logicalSize, orbitAzimuth, orbitElevation,
-         orbitDistance, orbitTarget, divisor, useGpu] {
+         orbitDistance, orbitTarget, divisor, useGpu, processed3dVelocity,
+         processedVelocity] {
             const auto stale = [&] {
                 return requestId != requestToken->load(std::memory_order_relaxed);
             };
@@ -5852,6 +5911,11 @@ void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
             }
             std::shared_ptr<const VolumeBrick> brickNow = brick;
             double buildMs = 0.0;
+            // Cache identity stays the source chunk; only the build input is
+            // the processed-velocity copy, so orbiting reuses the brick.
+            std::shared_ptr<const DecodedChunk> buildChunk = chunk;
+            if (processed3dVelocity)
+                buildChunk = processedVelocityChunk(chunk, processedVelocity);
             // The box is part of the cache key: a new box is a new brick, and
             // the same box must not rebuild on a no-op drag.
             if (!brickNow || brickChunk != chunk || brickProduct != product ||
@@ -5863,7 +5927,7 @@ void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
                 brickDims.centerYMeters = box.centerYMeters;
                 QElapsedTimer buildTimer;
                 buildTimer.start();
-                VolumeBrick fresh = buildVolumeBrick(*chunk, product, brickDims);
+                VolumeBrick fresh = buildVolumeBrick(*buildChunk, product, brickDims);
                 buildMs = static_cast<double>(buildTimer.elapsed());
                 brickNow = std::make_shared<const VolumeBrick>(std::move(fresh));
             }
