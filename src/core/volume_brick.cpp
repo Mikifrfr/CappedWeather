@@ -192,9 +192,10 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
     // Vertical fill: walk each (ix, iy) column and bridge the empty levels
     // between two measured voxels, lerping the value so the column transitions
     // rather than stepping. Only measured samples bound a run, so no column
-    // grows a top or a bottom that no gate supports; only different sweeps are
-    // bridged, so a single tilt is never filled with itself; and the fill is
-    // bounded by its two ends, so it never invents a stronger return.
+    // grows a top or a bottom that no gate supports; only consecutive sweeps
+    // are bridged, so a single tilt is never filled with itself and a sampled
+    // but empty tilt is a hole rather than a gap; and the fill is bounded by
+    // its two ends, so it never invents a stronger return.
     std::vector<std::uint8_t> bridged;
     if (!sweeps.empty()) bridged.assign(sweeps.size() + 1, 0);
     for (int iy = 0; iy < brick.ny; ++iy) {
@@ -206,7 +207,13 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
                 const std::size_t flat = brickFlatIndex(brick, ix, iy, iz);
                 if (brick.present[flat] == 0) continue;
                 const std::uint8_t sweep = measuredSweep[flat];
-                if (lowerZ >= 0 && iz - lowerZ > 1 && sweep != lowerSweep) {
+                // Bridge only adjacent sweeps: a tilt that was sampled and came
+                // back empty in this column is a hole, not an interpolation
+                // gap. The key is the sorted sweep slot + 1, so two tilts that
+                // are adjacent in the volume still bridge even when their raw
+                // elevation numbers are not consecutive.
+                if (lowerZ >= 0 && iz - lowerZ > 1 && sweep != 0 && lowerSweep != 0 &&
+                    static_cast<int>(sweep) == static_cast<int>(lowerSweep) + 1) {
                     const int upperValue = brick.value[flat];
                     const int gapLevels = iz - lowerZ;
                     for (int fill = lowerZ + 1; fill < iz; ++fill) {
