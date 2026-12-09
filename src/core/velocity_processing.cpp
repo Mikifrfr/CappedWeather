@@ -40,7 +40,12 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
         for (std::size_t gate = 0; gate < encodedValues.size(); ++gate) {
             const auto native = nativeValue(encodedValues[gate], ray.scaleByProduct.at(velocityIndex),
                                             ray.offsetByProduct.at(velocityIndex));
-            if (!native) continue;
+            if (!native) {
+                // Missing/range-folded gate: the next valid gate must not be
+                // unfolded against a stale pre-gap value.
+                previous = missing;
+                continue;
+            }
             const double raw = *native;
             double value = raw;
             if (options.mode != VelocityProcessingMode::Native && std::isfinite(previous) &&
