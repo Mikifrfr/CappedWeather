@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -817,8 +818,10 @@ private:
             params.fallbackSurface = glFallbackSurface_;
             rhi_.reset(QRhi::create(QRhi::OpenGLES2, &params));
         } else {
+#if defined(Q_OS_WIN)
             QRhiD3D11InitParams params;
             rhi_.reset(QRhi::create(QRhi::D3D11, &params));
+#endif
         }
         if (!rhi_) {
             *error = useGl ? QStringLiteral("OpenGL device creation failed")
@@ -930,10 +933,20 @@ public:
                           const VolumeCamera& camera, const std::vector<RgbaStop>& stops,
                           const int opacityPercent, const QSize& pixelSize) {
         QMutexLocker lock(&mutex_);
+        // Every request carries its own monotonic ticket. The GPU thread answers
+        // one request at a time, but a caller must wait for its own answer: with
+        // two panels queued, whichever waiter woke first used to copy reply_ and
+        // could hand the other panel's frame to the wrong caller.
+        const std::uint64_t ticket = ++nextTicket_;
         // Several 3D panels share this device: queue behind whichever frame is
-        // in flight rather than overwriting its request.
-        while (inFlight_ && isRunning()) {
-            if (!wake_.wait(&mutex_, kFrameTimeoutMs)) return timeoutFrame();
+        // in flight rather than overwriting its request, and behind an
+        // unconsumed reply so a late caller cannot overwrite it before its owner
+        // has copied it out.
+        while ((inFlight_ || replyPending_) && isRunning()) {
+            if (!wake_.wait(&mutex_, kFrameTimeoutMs)) {
+                if (!inFlight_ && !replyPending_) break;
+                return timeoutFrame();
+            }
         }
         if (!isRunning()) {
             VolumeGpuFrame frame;
@@ -941,19 +954,22 @@ public:
             return frame;
         }
         request_ = Request{brick, camera, stops, opacityPercent, pixelSize};
+        requestTicket_ = ticket;
         haveRequest_ = true;
         inFlight_ = true;
-        pending_ = true;
         wake_.wakeAll();
-        while (pending_) {
+        while (replyTicket_ != ticket) {
             if (!wake_.wait(&mutex_, kFrameTimeoutMs)) {
-                // Leave inFlight_ set: the next caller must not pile onto a
-                // request the driver never finished.
+                if (replyTicket_ == ticket) break;
+                // The GPU may still finish this request; tell it the reply has
+                // no reader so it is dropped instead of blocking every later
+                // caller behind an answer nobody will take.
+                abandonedTicket_ = ticket;
                 return timeoutFrame();
             }
         }
         VolumeGpuFrame frame = reply_;
-        inFlight_ = false;
+        replyPending_ = false;
         wake_.wakeAll();
         return frame;
     }
@@ -963,10 +979,12 @@ protected:
         RhiVolumeScene scene;
         for (;;) {
             Request request;
+            std::uint64_t ticket = 0;
             {
                 QMutexLocker lock(&mutex_);
                 while (!haveRequest_) wake_.wait(&mutex_);
                 request = request_;
+                ticket = requestTicket_;
                 haveRequest_ = false;
             }
             VolumeGpuFrame frame =
@@ -976,13 +994,15 @@ protected:
             uploads.store(scene.uploadCount(), std::memory_order_relaxed);
             {
                 QMutexLocker lock(&mutex_);
-                reply_ = std::move(frame);
-                pending_ = false;
-                // The caller that timed out still owns the request on paper; the
-                // frame it asked for is done here. Clear the in-flight flag so a
-                // later caller queues behind the GPU thread's actual work rather
-                // than waiting out kFrameTimeoutMs for a reply nobody will take.
                 inFlight_ = false;
+                if (abandonedTicket_ == ticket) {
+                    // The caller timed out and will never read this reply.
+                    abandonedTicket_ = 0;
+                } else {
+                    reply_ = std::move(frame);
+                    replyTicket_ = ticket;
+                    replyPending_ = true;
+                }
                 wake_.wakeAll();
             }
         }
@@ -1007,7 +1027,11 @@ private:
     QWaitCondition wake_;
     bool haveRequest_ = false;
     bool inFlight_ = false;
-    bool pending_ = false;
+    bool replyPending_ = false;
+    std::uint64_t nextTicket_ = 0;
+    std::uint64_t requestTicket_ = 0;
+    std::uint64_t replyTicket_ = 0;
+    std::uint64_t abandonedTicket_ = 0;
     Request request_;
     VolumeGpuFrame reply_;
 };
