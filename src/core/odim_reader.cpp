@@ -242,6 +242,11 @@ bool readAttrDoubleArray(const hid_t object, const char* name, const std::size_t
         return false;
     }
     if (status < 0) return false;
+    // Reject non-finite entries here so NaN can never reach wrapAzimuth() or
+    // a ray-sort comparator downstream.
+    for (const double value : values) {
+        if (!std::isfinite(value)) return false;
+    }
     *out = std::move(values);
     return true;
 }
@@ -290,10 +295,12 @@ bool readMomentSweep(const hid_t dataset, const char* moment, OdimSweep* sweep) 
         if (!readAttrDouble(where.id, "rscale", &rscale)) return false;
     }
     if (!std::isfinite(elevation) || elevation < 0.0 || elevation > 90.0) return false;
-    if (nbins < 1.0 || nbins > static_cast<double>(kMaxGates) || nrays < 1.0 ||
+    if (!std::isfinite(nbins) || !std::isfinite(nrays) || nbins < 1.0 ||
+        nbins > static_cast<double>(kMaxGates) || nrays < 1.0 ||
         nrays > static_cast<double>(kMaxRays)) {
         return false;
     }
+    if (!std::isfinite(rstart) || rstart < -100000.0 || rstart > 100000.0) return false;
     if (!std::isfinite(rscale) || rscale <= 0.0 || rscale > 5000.0) return false;
     const auto rays = static_cast<std::size_t>(nrays);
     const auto gates = static_cast<std::size_t>(nbins);
@@ -382,6 +389,9 @@ bool readMomentSweep(const hid_t dataset, const char* moment, OdimSweep* sweep) 
                 } else if (haveScalarStart) {
                     azimuth = scalarStart + static_cast<double>(ray) * uniformStep;
                 } else {
+                    azimuth = static_cast<double>(ray) * uniformStep;
+                }
+                if (!std::isfinite(azimuth)) {
                     azimuth = static_cast<double>(ray) * uniformStep;
                 }
                 sweep->rayAzimuthDegrees[ray] = wrapAzimuth(azimuth);
@@ -545,6 +555,12 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
         return std::nullopt;
     }
     std::sort(elevations.begin(), elevations.end(), [](const ElevationData& a, const ElevationData& b) {
+        // Defensive guard: readMomentSweep() rejects non-finite elevations, but
+        // a NaN comparator would violate strict weak ordering (std::sort UB).
+        const bool aFinite = std::isfinite(a.elevation);
+        const bool bFinite = std::isfinite(b.elevation);
+        if (aFinite != bFinite) return aFinite;
+        if (!aFinite) return false;
         return a.elevation < b.elevation;
     });
     const auto reflectivityIndex = static_cast<std::size_t>(ProductKind::Reflectivity);

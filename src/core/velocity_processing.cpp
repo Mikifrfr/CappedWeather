@@ -74,8 +74,15 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
         std::sort(order.begin(), order.end(), [&chunk](const auto left, const auto right) {
             const auto& a = chunk.rays[left];
             const auto& b = chunk.rays[right];
-            return a.elevationNumber < b.elevationNumber ||
-                   (a.elevationNumber == b.elevationNumber && a.azimuthDegrees < b.azimuthDegrees);
+            if (a.elevationNumber != b.elevationNumber) {
+                return a.elevationNumber < b.elevationNumber;
+            }
+            // Non-finite azimuths would violate strict weak ordering (UB).
+            const bool aFinite = std::isfinite(a.azimuthDegrees);
+            const bool bFinite = std::isfinite(b.azimuthDegrees);
+            if (aFinite != bFinite) return aFinite;
+            if (!aFinite) return false;
+            return a.azimuthDegrees < b.azimuthDegrees;
         });
         for (std::size_t orderedIndex = 1; orderedIndex < order.size(); ++orderedIndex) {
             const auto previousIndex = order[orderedIndex - 1];
