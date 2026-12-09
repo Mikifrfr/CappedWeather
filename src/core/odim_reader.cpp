@@ -348,8 +348,9 @@ std::optional<std::size_t> nearestRayForAzimuth(const OdimSweep& sweep, const do
 }
 
 // Reads where/{elangle,nbins,nrays,rstart,rscale} and how/{startazA,stopazA,NI}
-// once per dataset. Every moment in the dataset shares this geometry.
-bool readOdimGeometry(const hid_t dataset, OdimDatasetGeometry* geometry) {
+// once per dataset. Dataset-level how attributes win; root-level /how is the
+// spec-legal fallback for writers that keep the azimuth arrays there.
+bool readOdimGeometry(const hid_t file, const hid_t dataset, OdimDatasetGeometry* geometry) {
     double elevation = 0.0;
     double nbins = 0.0;
     double nrays = 0.0;
@@ -385,25 +386,36 @@ bool readOdimGeometry(const hid_t dataset, OdimDatasetGeometry* geometry) {
     geometry->rayAzimuthDegrees.assign(rays, 0.0);
     const double uniformStep = 360.0 / static_cast<double>(rays);
     {
-        H5Handle how = openGroup(dataset, "how");
+        H5Handle datasetHow = openGroup(dataset, "how");
+        H5Handle rootHow = openGroup(file, "how");
         std::vector<double> startAz;
         std::vector<double> stopAz;
-        double scalarStart = 0.0;
-        bool haveScalarStart = false;
-        if (how.valid()) {
-            readAttrDoubleArray(how.id, "startazA", rays, &startAz);
-            readAttrDoubleArray(how.id, "stopazA", rays, &stopAz);
-            haveScalarStart = readAttrDouble(how.id, "startazA", &scalarStart);
-            // Folding Nyquist for the velocity moment on this scan.
-            // Single-PRF C-band scans run as low as ~6 m/s; unfolding
-            // those at a 25 m/s panel default leaves fold boundaries in
-            // the grid, and fold boundaries pass meso gates at close
-            // range (HRGOL: NI 6.1, phantom MESO at 18 km).
-            double ni = 0.0;
-            if (readAttrDouble(how.id, "NI", &ni) && std::isfinite(ni) && ni > 0.0 &&
-                ni < 100.0) {
-                geometry->nyquistMetersPerSecond = ni;
+        const auto readAzimuthArray = [&](const char* name, std::vector<double>* out) {
+            if (datasetHow.valid() && readAttrDoubleArray(datasetHow.id, name, rays, out)) {
+                return true;
             }
+            return rootHow.valid() && readAttrDoubleArray(rootHow.id, name, rays, out);
+        };
+        readAzimuthArray("startazA", &startAz);
+        readAzimuthArray("stopazA", &stopAz);
+        double scalarStart = 0.0;
+        bool haveScalarStart =
+            datasetHow.valid() && readAttrDouble(datasetHow.id, "startazA", &scalarStart);
+        if (!haveScalarStart && rootHow.valid()) {
+            haveScalarStart = readAttrDouble(rootHow.id, "startazA", &scalarStart);
+        }
+        // Folding Nyquist for the velocity moment on this scan.
+        // Single-PRF C-band scans run as low as ~6 m/s; unfolding
+        // those at a 25 m/s panel default leaves fold boundaries in
+        // the grid, and fold boundaries pass meso gates at close
+        // range (HRGOL: NI 6.1, phantom MESO at 18 km).
+        double ni = 0.0;
+        bool haveNi = datasetHow.valid() && readAttrDouble(datasetHow.id, "NI", &ni);
+        if (!haveNi && rootHow.valid()) {
+            haveNi = readAttrDouble(rootHow.id, "NI", &ni);
+        }
+        if (haveNi && std::isfinite(ni) && ni > 0.0 && ni < 100.0) {
+            geometry->nyquistMetersPerSecond = ni;
         }
         for (std::size_t ray = 0; ray < rays; ++ray) {
             double azimuth = 0.0;
@@ -580,7 +592,7 @@ std::optional<OdimReadResult> readOdimElevations(const std::span<const std::byte
         H5Handle dataset = openGroup(file.id, groupName);
         if (!dataset.valid()) break;
         OdimDatasetGeometry geometry;
-        if (!readOdimGeometry(dataset.id, &geometry)) {
+        if (!readOdimGeometry(file.id, dataset.id, &geometry)) {
             ++result.rejectedBlocks;
             continue;
         }
