@@ -101,6 +101,20 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
             // Intentional: 0/360 wrap neighbours are not joined; this is display
             // unfolding only, not for nowcast, so the north seam stays unfolded.
             if (chunk.rays[previousIndex].elevationNumber != chunk.rays[currentIndex].elevationNumber) continue;
+            // Do not join across a missing sector: the first ray after a large
+            // circular gap is not a dealiasing neighbour.
+            const auto& previousRay = chunk.rays[previousIndex];
+            const auto& currentRay = chunk.rays[currentIndex];
+            if (!std::isfinite(previousRay.azimuthDegrees) ||
+                !std::isfinite(currentRay.azimuthDegrees)) {
+                continue;
+            }
+            double azimuthGap = std::fabs(static_cast<double>(currentRay.azimuthDegrees) -
+                                          static_cast<double>(previousRay.azimuthDegrees));
+            if (azimuthGap > 180.0) azimuthGap = 360.0 - azimuthGap;
+            double beamwidth = static_cast<double>(currentRay.azimuthResolutionDegrees);
+            if (!std::isfinite(beamwidth) || beamwidth <= 0.0) beamwidth = 1.0;
+            if (azimuthGap > beamwidth * 1.5) continue;
             auto& current = result[currentIndex];
             const auto& previous = result[previousIndex];
             const auto commonGates = std::min(current.size(), previous.size());
