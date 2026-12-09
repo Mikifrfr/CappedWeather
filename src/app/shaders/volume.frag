@@ -70,9 +70,9 @@ void main()
         // gradient whose components are comparable across anisotropic voxels.
         vec3 d = 0.5 * h / span;
         float t = tEnter;
+        vec3 uvw = (gEye.xyz + dir * t - lo) / span;
         for (int s = 0; s < maxSteps; ++s) {
             if (t >= tExit || alpha >= 0.98) break;
-            vec3 uvw = (gEye.xyz + dir * t - lo) / span;
             vec2 volSample = textureLod(gVolume, uvw, 0.0).rg;
             if (volSample.y > 0.0) {
                 float value01 = clamp(volSample.x / volSample.y, 0.0, 1.0);
@@ -85,25 +85,30 @@ void main()
                 // fixed per-sample alpha saturates into a fog shell.
                 float gate = 1.0 - exp(-sigma * gBoxLo.w * stepMeters);
                 if (gate > 0.002) {
+                    float weight = (1.0 - alpha) * gate;
+                    float shade = gBoxHi.w;
                     // Gradient of the unnormalised field (value * present),
                     // the same fold brickSurfaceNormal() uses so a hole edge
-                    // has its own falloff.
-                    float gx = (filteredValue(uvw + vec3(d.x, 0.0, 0.0)) -
-                                filteredValue(uvw - vec3(d.x, 0.0, 0.0))) / h.x;
-                    float gy = (filteredValue(uvw + vec3(0.0, d.y, 0.0)) -
-                                filteredValue(uvw - vec3(0.0, d.y, 0.0))) / h.y;
-                    float gz = (filteredValue(uvw + vec3(0.0, 0.0, d.z)) -
-                                filteredValue(uvw - vec3(0.0, 0.0, d.z))) / h.z;
-                    vec3 normal = vec3(-gx, -gy, -gz);
-                    float len = length(normal);
-                    float shade = gBoxHi.w;
-                    if (len > 1e-9)
-                        shade += (1.0 - gBoxHi.w) * max(0.0, dot(normal / len, gLight.xyz));
-                    accum += (1.0 - alpha) * color.rgb * shade * gate;
-                    alpha += (1.0 - alpha) * gate;
+                    // has its own falloff. Six fetches are invisible when the
+                    // sample can change the pixel by less than 1%.
+                    if (weight > 0.01) {
+                        float gx = (filteredValue(uvw + vec3(d.x, 0.0, 0.0)) -
+                                    filteredValue(uvw - vec3(d.x, 0.0, 0.0))) / h.x;
+                        float gy = (filteredValue(uvw + vec3(0.0, d.y, 0.0)) -
+                                    filteredValue(uvw - vec3(0.0, d.y, 0.0))) / h.y;
+                        float gz = (filteredValue(uvw + vec3(0.0, 0.0, d.z)) -
+                                    filteredValue(uvw - vec3(0.0, 0.0, d.z))) / h.z;
+                        vec3 normal = vec3(-gx, -gy, -gz);
+                        float len = length(normal);
+                        if (len > 1e-9)
+                            shade += (1.0 - gBoxHi.w) * max(0.0, dot(normal / len, gLight.xyz));
+                    }
+                    accum += weight * color.rgb * shade;
+                    alpha += weight;
                 }
             }
             t += stepMeters;
+            uvw += dir * stepMeters / span;
         }
     }
     vec3 rgb = accum + (1.0 - alpha) * gBackground.rgb;

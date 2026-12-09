@@ -143,10 +143,10 @@ float4 psMain(float4 pos : SV_Position) : SV_Target
         // the full voxel span to give a per-metre gradient (see the GLSL copy).
         const float3 d = 0.5 * h / span;
         float t = tEnter;
+        float3 uvw = (gEye.xyz + dir * t - lo) / span;
         [loop]
         for (int s = 0; s < maxSteps; ++s) {
             if (t >= tExit || alpha >= 0.98) break;
-            float3 uvw = (gEye.xyz + dir * t - lo) / span;
             float2 volSample = gVolume.SampleLevel(gVolumeSampler, uvw, 0);
             if (volSample.y > 0.0) {
                 float value01 = saturate(volSample.x / volSample.y);
@@ -159,25 +159,30 @@ float4 psMain(float4 pos : SV_Position) : SV_Target
                 // fixed per-sample alpha saturates into a fog shell.
                 float gate = 1.0 - exp(-sigma * gBoxLo.w * stepMeters);
                 if (gate > 0.002) {
+                    float weight = (1.0 - alpha) * gate;
+                    float shade = gBoxHi.w;
                     // Gradient of the unnormalised field (value * present),
                     // the same fold brickSurfaceNormal() uses so a hole edge
-                    // has its own falloff.
-                    float gx = (filteredValue(uvw + float3(d.x, 0.0, 0.0)) -
-                                filteredValue(uvw - float3(d.x, 0.0, 0.0))) / h.x;
-                    float gy = (filteredValue(uvw + float3(0.0, d.y, 0.0)) -
-                                filteredValue(uvw - float3(0.0, d.y, 0.0))) / h.y;
-                    float gz = (filteredValue(uvw + float3(0.0, 0.0, d.z)) -
-                                filteredValue(uvw - float3(0.0, 0.0, d.z))) / h.z;
-                    float3 normal = float3(-gx, -gy, -gz);
-                    float len = length(normal);
-                    float shade = gBoxHi.w;
-                    if (len > 1e-9)
-                        shade += (1.0 - gBoxHi.w) * max(0.0, dot(normal / len, gLight.xyz));
-                    accum += (1.0 - alpha) * color.rgb * shade * gate;
-                    alpha += (1.0 - alpha) * gate;
+                    // has its own falloff. Skip the six fetches when the sample
+                    // cannot change the pixel by at least 1% (see GLSL copy).
+                    if (weight > 0.01) {
+                        float gx = (filteredValue(uvw + float3(d.x, 0.0, 0.0)) -
+                                    filteredValue(uvw - float3(d.x, 0.0, 0.0))) / h.x;
+                        float gy = (filteredValue(uvw + float3(0.0, d.y, 0.0)) -
+                                    filteredValue(uvw - float3(0.0, d.y, 0.0))) / h.y;
+                        float gz = (filteredValue(uvw + float3(0.0, 0.0, d.z)) -
+                                    filteredValue(uvw - float3(0.0, 0.0, d.z))) / h.z;
+                        float3 normal = float3(-gx, -gy, -gz);
+                        float len = length(normal);
+                        if (len > 1e-9)
+                            shade += (1.0 - gBoxHi.w) * max(0.0, dot(normal / len, gLight.xyz));
+                    }
+                    accum += weight * color.rgb * shade;
+                    alpha += weight;
                 }
             }
             t += stepMeters;
+            uvw += dir * stepMeters / span;
         }
     }
     float3 rgb = accum + (1.0 - alpha) * gBackground.rgb;
