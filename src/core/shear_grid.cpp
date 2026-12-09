@@ -55,6 +55,22 @@ std::vector<ShearCell> computeShearGrid(
         // Low-to-mid tilts carry the meso; skip high PPI slices for speed.
         if (elevDeg > 8.0F) continue;
         const int n = static_cast<int>(rays.size());
+        // A full-circle sweep may wrap the azimuth window across 0/360; a
+        // sector scan must not (its first and last rays are not neighbours).
+        double largestAzimuthGap = 0.0;
+        for (int i = 1; i < n; ++i) {
+            largestAzimuthGap =
+                std::max(largestAzimuthGap, static_cast<double>(chunk.rays[rays[i]].azimuthDegrees) -
+                                                chunk.rays[rays[i - 1]].azimuthDegrees);
+        }
+        if (n > 1) {
+            largestAzimuthGap = std::max(
+                largestAzimuthGap,
+                static_cast<double>(chunk.rays[rays.front()].azimuthDegrees) + 360.0 -
+                    chunk.rays[rays.back()].azimuthDegrees);
+        }
+        const bool fullCircle = n > 1 && std::isfinite(largestAzimuthGap) &&
+                                largestAzimuthGap <= 5.0;
         for (int ri = 0; ri < n; ++ri) {
             const std::size_t rayIdx = rays[ri];
             const auto& ray = chunk.rays[rayIdx];
@@ -88,8 +104,12 @@ std::vector<ShearCell> computeShearGrid(
                 double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0, sumYY = 0.0;
                 int samples = 0;
                 for (int dr = -config.azimuthHalfWindow; dr <= config.azimuthHalfWindow; ++dr) {
-                    const int rj = ri + dr;
-                    if (rj < 0 || rj >= n) continue;
+                    int rj = ri + dr;
+                    if (fullCircle) {
+                        rj = (rj % n + n) % n;
+                    } else if (rj < 0 || rj >= n) {
+                        continue;
+                    }
                     const std::size_t nRayIdx = rays[rj];
                     const auto& nRay = chunk.rays[nRayIdx];
                     if (nRayIdx >= dealiasedVelocity.size()) continue;
