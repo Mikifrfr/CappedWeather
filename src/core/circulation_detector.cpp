@@ -85,6 +85,7 @@ std::vector<CirculationDetection> detectCirculations(
     }
 
     struct TiltCouplets {
+        std::uint8_t elevationNumber = 0;
         double elevationDeg = 0.0;
         std::vector<Couplet> couplets;
     };
@@ -94,6 +95,7 @@ std::vector<CirculationDetection> detectCirculations(
     for (const auto& [elev, rays] : tilts) {
         if (rays.size() < 2) continue;
         TiltCouplets tilt;
+        tilt.elevationNumber = elev;
         tilt.elevationDeg = chunk.rays[rays.front()].elevationDegrees;
         const std::size_t pairs = rays.size();  // includes wraparound pair
         for (std::size_t p = 0; p < pairs; ++p) {
@@ -212,8 +214,12 @@ std::vector<CirculationDetection> detectCirculations(
     }
 
     // Vertical association: greedy low-to-high columns within align tolerance.
+    // Columns carry the elevation number they were last seen at so a pair of
+    // couplets can only merge across one missing tilt, never a whole gap in
+    // the volume (0.5 deg and 19.5 deg are not one deep circulation).
     struct Column {
         std::vector<Couplet> members;
+        std::uint8_t lastElevation = 0;
     };
     std::vector<Column> columns;
     for (auto& tilt : perTilt) {
@@ -221,6 +227,10 @@ std::vector<CirculationDetection> detectCirculations(
         // Extend existing columns from the column top (one skipped tilt
         // tolerated); match the nearest couplet within align tolerance.
         for (auto& column : columns) {
+            if (static_cast<int>(tilt.elevationNumber) -
+                    static_cast<int>(column.lastElevation) >
+                2)
+                continue;
             const auto& top = column.members.back();
             double best = -1.0;
             double bestDist = 0.0;
@@ -237,11 +247,13 @@ std::vector<CirculationDetection> detectCirculations(
             }
             if (best >= 0.0) {
                 column.members.push_back(tilt.couplets[static_cast<std::size_t>(best)]);
+                column.lastElevation = tilt.elevationNumber;
                 used[static_cast<std::size_t>(best)] = true;
             }
         }
         for (std::size_t i = 0; i < tilt.couplets.size(); ++i) {
-            if (!used[i]) columns.push_back(Column{{tilt.couplets[i]}});
+            if (!used[i])
+                columns.push_back(Column{{tilt.couplets[i]}, tilt.elevationNumber});
         }
     }
 
