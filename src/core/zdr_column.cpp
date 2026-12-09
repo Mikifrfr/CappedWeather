@@ -9,6 +9,12 @@
 
 namespace cappedweather {
 
+namespace {
+// A ZDR column must be vertically continuous; tilted members more than this
+// far apart are separate elevated ZDR maxima, not one column.
+constexpr double kMaxVerticalGapMeters = 1000.0;
+}  // namespace
+
 std::vector<ZdrColumn> detectZdrColumns(const DecodedChunk& chunk, const double radarLatitudeDeg,
                                        const double radarLongitudeDeg,
                                        const double radarElevationMeters,
@@ -93,9 +99,12 @@ std::vector<ZdrColumn> detectZdrColumns(const DecodedChunk& chunk, const double 
         double bestLat = 0.0;
         double bestLon = 0.0;
         std::set<int> tilts;
+        std::vector<double> memberHeights;
+        memberHeights.reserve(group.members.size());
         for (const auto& member : group.members) {
             top = std::max(top, member.heightMsl);
             bottom = std::min(bottom, member.heightMsl);
+            memberHeights.push_back(member.heightMsl);
             tilts.insert(member.tilt);
             if (member.zdr > bestZdr) {
                 bestZdr = member.zdr;
@@ -104,6 +113,17 @@ std::vector<ZdrColumn> detectZdrColumns(const DecodedChunk& chunk, const double 
                 bestLon = member.lon;
             }
         }
+        // Depth without continuity is two unrelated high-ZDR layers aliased
+        // into one group by their horizontal distance alone.
+        std::sort(memberHeights.begin(), memberHeights.end());
+        bool continuous = true;
+        for (std::size_t i = 1; i < memberHeights.size(); ++i) {
+            if (memberHeights[i] - memberHeights[i - 1] > kMaxVerticalGapMeters) {
+                continuous = false;
+                break;
+            }
+        }
+        if (!continuous) continue;
         const double depth = top - bottom;
         if (!std::isfinite(depth) || depth < config.minDepthMeters) continue;
         if (top < config.minTopMslMeters) continue;
