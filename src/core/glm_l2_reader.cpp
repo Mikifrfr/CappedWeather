@@ -1,6 +1,7 @@
 #include "core/glm_l2_reader.hpp"
 #include "core/hdf5_serial.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 
@@ -77,12 +78,72 @@ bool glmL2ReaderAvailable() {
 #ifdef CAPPEDWEATHER_HAS_NETCDF
 namespace {
 
+// Attribute reads must be scalar: nc_get_att_double() writes the attribute's
+// full declared extent, so an array attribute would overwrite the output.
+enum class AttrStatus { Missing, Ok, Malformed };
+
+AttrStatus readScalarAttrDouble(const int ncid, const int varid, const char* name, double& out) {
+    nc_type type = NC_NAT;
+    std::size_t length = 0;
+    if (nc_inq_att(ncid, varid, name, &type, &length) != NC_NOERR) {
+        return AttrStatus::Missing;
+    }
+    if (length != 1 || (type != NC_BYTE && type != NC_UBYTE && type != NC_SHORT &&
+                        type != NC_USHORT && type != NC_INT && type != NC_UINT &&
+                        type != NC_INT64 && type != NC_UINT64 && type != NC_FLOAT &&
+                        type != NC_DOUBLE)) {
+        return AttrStatus::Malformed;
+    }
+    if (nc_get_att_double(ncid, varid, name, &out) != NC_NOERR) {
+        return AttrStatus::Malformed;
+    }
+    return AttrStatus::Ok;
+}
+
+// Whole-array reads write the variable's declared extent. Require exactly the
+// requested element count so a malformed file cannot overrun the staging buffer.
+bool oneDimensionalExtent(const int ncid, const int varid, const std::size_t expected) {
+    int ndims = -1;
+    if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR || ndims != 1) {
+        return false;
+    }
+    int dimid = -1;
+    std::size_t length = 0;
+    if (nc_inq_vardimid(ncid, varid, &dimid) != NC_NOERR ||
+        nc_inq_dimlen(ncid, dimid, &length) != NC_NOERR) {
+        return false;
+    }
+    return length == expected;
+}
+
+// Scalar variable read through nc_get_var1_double(): never trusts the variable
+// extent for a single-value output.
+bool readScalarVarDouble(const int ncid, const int varid, double& out) {
+    int ndims = -1;
+    if (nc_inq_varndims(ncid, varid, &ndims) != NC_NOERR || ndims > 1) {
+        return false;
+    }
+    if (ndims == 1) {
+        int dimid = -1;
+        std::size_t length = 0;
+        if (nc_inq_vardimid(ncid, varid, &dimid) != NC_NOERR ||
+            nc_inq_dimlen(ncid, dimid, &length) != NC_NOERR || length != 1) {
+            return false;
+        }
+    }
+    const std::size_t index[1] = {0};
+    return nc_get_var1_double(ncid, varid, index, &out) == NC_NOERR;
+}
+
 // Reads a 1-D variable as double, applying scale_factor/add_offset attributes.
-// Returns false when the variable is missing.
+// Returns false when the variable is missing or its declared shape is unsafe.
 bool readVarScaled(const int ncid, const char* name, const std::size_t count,
                    std::vector<double>& out, double& fillValue) {
     int varid = -1;
     if (nc_inq_varid(ncid, name, &varid) != NC_NOERR) {
+        return false;
+    }
+    if (!oneDimensionalExtent(ncid, varid, count)) {
         return false;
     }
     out.assign(count, 0.0);
@@ -90,17 +151,30 @@ bool readVarScaled(const int ncid, const char* name, const std::size_t count,
         return false;
     }
     double scale = 1.0;
+    switch (readScalarAttrDouble(ncid, varid, "scale_factor", scale)) {
+    case AttrStatus::Malformed: return false;
+    case AttrStatus::Missing: scale = 1.0; break;
+    case AttrStatus::Ok: break;
+    }
     double offset = 0.0;
+    switch (readScalarAttrDouble(ncid, varid, "add_offset", offset)) {
+    case AttrStatus::Malformed: return false;
+    case AttrStatus::Missing: offset = 0.0; break;
+    case AttrStatus::Ok: break;
+    }
+    double fill = 0.0;
     fillValue = 0.0;
     bool hasFill = false;
-    if (nc_get_att_double(ncid, varid, "scale_factor", &scale) != NC_NOERR) {
-        scale = 1.0;
-    }
-    if (nc_get_att_double(ncid, varid, "add_offset", &offset) != NC_NOERR) {
-        offset = 0.0;
-    }
-    if (nc_get_att_double(ncid, varid, "_FillValue", &fillValue) == NC_NOERR) {
+    switch (readScalarAttrDouble(ncid, varid, "_FillValue", fill)) {
+    case AttrStatus::Malformed: return false;
+    case AttrStatus::Missing: break;
+    case AttrStatus::Ok:
+        fillValue = fill;
         hasFill = true;
+        break;
+    }
+    if (!std::isfinite(scale) || !std::isfinite(offset)) {
+        return false;
     }
     const double rawFill = hasFill ? fillValue : 0.0;
     for (double& v : out) {
@@ -140,8 +214,13 @@ std::optional<std::vector<LightningFlash>> readGlmL2Lcfa(const std::string& path
         nc_inq_dimid(ncid, "number_of_flashes", &flashDim) == NC_NOERR &&
         nc_inq_dimlen(ncid, flashDim, &flashCount) == NC_NOERR &&
         nc_inq_varid(ncid, "product_time", &productTimeId) == NC_NOERR &&
-        nc_get_var_double(ncid, productTimeId, &productTime) == NC_NOERR &&
+        readScalarVarDouble(ncid, productTimeId, productTime) &&
         nc_inq_varid(ncid, "flash_id", &flashIdVar) == NC_NOERR;
+
+    if (dimsOk && flashCount == 0) {
+        nc_close(ncid);
+        return std::vector<LightningFlash>{};
+    }
 
     if (dimsOk) {
         std::vector<double> timeOffset, lat, lon, energy, area;
@@ -156,7 +235,8 @@ std::optional<std::vector<LightningFlash>> readGlmL2Lcfa(const std::string& path
             std::vector<LightningFlash> flashes;
             flashes.reserve(flashCount);
             std::vector<int> ids(flashCount, 0);
-            if (nc_get_var_int(ncid, flashIdVar, ids.data()) != NC_NOERR) {
+            if (!oneDimensionalExtent(ncid, flashIdVar, flashCount) ||
+                nc_get_var_int(ncid, flashIdVar, ids.data()) != NC_NOERR) {
                 nc_close(ncid);
                 return std::nullopt;
             }
