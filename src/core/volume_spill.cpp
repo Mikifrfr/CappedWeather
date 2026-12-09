@@ -1,6 +1,7 @@
 #include "core/volume_spill.hpp"
 
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -12,10 +13,12 @@ namespace {
 
 constexpr std::uint32_t kMagic = 0x43574456; // "CWDV"
 // v2 appends the volume-level Volume Coverage Pattern after the ray table.
-// v1 files still load: their pattern reads as 0 (not carried), which is the
-// same value the label already renders as "no token". A v2 file read by an
-// older build fails clean instead of being misread.
-constexpr std::uint16_t kVersion = 2;
+// v3 appends each ray's velocity Nyquist after its product tables, so a
+// spilled C-band volume keeps the folding interval it was decoded with.
+// v1 and v2 files still load: their per-ray Nyquist reads as 0 (unknown),
+// which downstream treats as "fall back to the panel Nyquist". A file written
+// by an older build with a newer version fails clean instead of being misread.
+constexpr std::uint16_t kVersion = 3;
 constexpr std::uint16_t kOldestVersion = 1;
 
 template <typename T>
@@ -48,7 +51,9 @@ bool writeLe(std::ofstream& file, const T value) {
 template <typename T>
 bool readLe(const std::byte*& cursor, const std::byte* end, T& value) {
     static_assert(std::is_trivially_copyable_v<T>);
-    if (cursor + sizeof(T) > end) return false;
+    // Compare remaining bytes: forming cursor + sizeof(T) is undefined once it
+    // is past the end of the buffer, even before any load.
+    if (end - cursor < static_cast<std::ptrdiff_t>(sizeof(T))) return false;
     if constexpr (std::endian::native == std::endian::big) {
         std::byte flipped[sizeof(T)];
         for (std::size_t i = 0; i < sizeof(T); ++i) flipped[i] = cursor[sizeof(T) - 1 - i];
@@ -61,7 +66,7 @@ bool readLe(const std::byte*& cursor, const std::byte* end, T& value) {
 }
 
 bool readBytes(const std::byte*& cursor, const std::byte* end, char* out, std::size_t count) {
-    if (cursor + count > end) return false;
+    if (cursor > end || count > static_cast<std::size_t>(end - cursor)) return false;
     std::memcpy(out, cursor, count);
     cursor += count;
     return true;
@@ -117,13 +122,16 @@ bool spillVolume(const DecodedChunk& chunk, const std::string& path) {
             if (!writeLe(file, ray.scaleByProduct[product])) return false;
             if (!writeLe(file, ray.offsetByProduct[product])) return false;
         }
+        // v3: per-ray folding interval, appended so the ray record stays a
+        // superset of the v1/v2 layout.
+        if (!writeLe(file, ray.nyquistMetersPerSecond)) return false;
     }
     if (!writeLe(file, chunk.volumeCoveragePattern)) return false;
     // Optional one-byte trailer: the chunk's moment sentinel convention, written
     // after the pattern v2 appended. Files written before this existed end at
     // the last ray (v1) or after the pattern (v2) and load as Unknown (both 0
-    // and 1 read as no data, the old behaviour), so the version stays 2 and old
-    // spill files remain readable.
+    // and 1 read as no data, the old behaviour). v3 keeps the trailer last so
+    // older and newer spill files stay readable.
     if (chunk.momentEncoding != MomentEncoding::Unknown) {
         if (!writeLe(file, static_cast<std::uint8_t>(chunk.momentEncoding))) return false;
     }
@@ -173,7 +181,7 @@ std::shared_ptr<DecodedChunk> loadSpilledVolume(const std::string& path) {
             ray.fields[product].resize(static_cast<std::size_t>(gateSize));
             if (gateSize > 0) {
                 const std::size_t bytes = static_cast<std::size_t>(gateSize) * sizeof(std::uint16_t);
-                if (cursor + bytes > end) return nullptr;
+                if (cursor > end || bytes > static_cast<std::size_t>(end - cursor)) return nullptr;
                 std::memcpy(ray.fields[product].data(), cursor, bytes);
                 if constexpr (std::endian::native == std::endian::big) {
                     for (auto& gate : ray.fields[product]) {
@@ -188,6 +196,8 @@ std::shared_ptr<DecodedChunk> loadSpilledVolume(const std::string& path) {
                 !readLe(cursor, end, ray.offsetByProduct[product]))
                 return nullptr;
         }
+        // v1/v2 do not carry it: 0 means unknown, the existing panel fallback.
+        if (version >= 3 && !readLe(cursor, end, ray.nyquistMetersPerSecond)) return nullptr;
         chunk->rays.push_back(std::move(ray));
     }
     if (version >= 2 && !readLe(cursor, end, chunk->volumeCoveragePattern)) return nullptr;
