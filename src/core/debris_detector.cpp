@@ -12,6 +12,7 @@
 namespace cappedweather {
 namespace {
 
+constexpr double kPi = 3.14159265358979323846;
 // A single noisy gate is not a debris hole: a real TDS spans several gates.
 constexpr int kMinLowCcGates = 3;
 
@@ -53,12 +54,12 @@ std::vector<TdsDetection> detectDebrisSignatures(
         const double rangeKm = rb.distanceMeters / 1000.0;
         if (!std::isfinite(rangeKm) || rangeKm <= 0.0 || rangeKm > config.maxRangeKm) continue;
         // Azimuth window: search disc as seen from the radar, plus margin.
-        // Sized for the 2x contrast annulus; the exact disc/annulus split
-        // happens per gate below by true distance from the vortex fix.
-        const double azTolDeg =
-            std::clamp(config.searchRadiusKm * 2.0 / std::max(1.0, rangeKm) * 57.2958, 0.5,
-                       12.0) +
-            1.0;
+        // At close range the disc subtends a wide arc, so use the geometric
+        // half-width asin(2R/range) instead of a fixed angular cap; the exact
+        // disc/annulus split happens per gate below by true distance.
+        const double azTolDeg = std::min(
+            180.0,
+            std::asin(std::min(1.0, 2.0 * config.searchRadiusKm / rangeKm)) * 180.0 / kPi + 1.0);
 
         double bestCc = std::numeric_limits<double>::infinity();
         double bestRef = -std::numeric_limits<double>::infinity();
