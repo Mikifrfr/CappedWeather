@@ -1470,19 +1470,22 @@ DecodedRay syntheticZdrRay(const float azimuth, const std::uint8_t elevationNumb
 }  // namespace
 
 void testZdrColumns() {
-    // One compact column: 4 adjacent gates on two tilts (1 and 10 deg).
-    // Every candidate sits inside a 3 km ball, so seed-radius grouping
-    // yields exactly one column reaching past 3 km MSL with ~2.9 km depth.
+    // One compact column: 4 adjacent gates on four tilts (1, 3.5, 6.5 and
+    // 10 deg). Every candidate sits inside a 3 km ball, and the intermediate
+    // tilts keep each consecutive height gap below the 1 km continuity limit,
+    // so seed-radius grouping yields exactly one column reaching past 3 km MSL.
     DecodedChunk chunk;
     chunk.radarId = "KTLX";
     chunk.rays.push_back(syntheticZdrRay(90.0F, 1, 1.0F, 2.5, 55.0, 15000, 4));
-    chunk.rays.push_back(syntheticZdrRay(90.0F, 2, 10.0F, 2.5, 55.0, 15000, 4));
+    chunk.rays.push_back(syntheticZdrRay(90.0F, 2, 3.5F, 2.5, 55.0, 15000, 4));
+    chunk.rays.push_back(syntheticZdrRay(90.0F, 3, 6.5F, 2.5, 55.0, 15000, 4));
+    chunk.rays.push_back(syntheticZdrRay(90.0F, 4, 10.0F, 2.5, 55.0, 15000, 4));
     const auto columns = detectZdrColumns(chunk, 35.0, -97.0, 300.0, {});
     assert(columns.size() == 1);
     assert(std::abs(columns.front().maxZdrDb - 2.5) < 0.05);
     assert(columns.front().topMslMeters > 3000.0);
     assert(columns.front().depthMeters > 1500.0);
-    assert(columns.front().tiltCount == 2);
+    assert(columns.front().tiltCount == 4);
     assert(columns.front().maxReflectivityDbz > 50.0);
     // High ZDR in weak echo is not a column.
     {
@@ -1813,7 +1816,8 @@ void testSrh() {
     {
         const std::vector<VadLevel> levels = {
             syntheticVadLevel(400.0, 10.0, 0.0), syntheticVadLevel(1000.0, 10.0, 0.0),
-            syntheticVadLevel(1800.0, 10.0, 0.0), syntheticVadLevel(2800.0, 10.0, 0.0)};
+            syntheticVadLevel(1300.0, 10.0, 0.0), syntheticVadLevel(1800.0, 10.0, 0.0),
+            syntheticVadLevel(2800.0, 10.0, 0.0), syntheticVadLevel(3300.0, 10.0, 0.0)};
         BunkersMotion motion;
         motion.valid = true;
         motion.weakShear = true;
@@ -1827,13 +1831,14 @@ void testSrh() {
         assert(std::abs(srh.srh03M2PerS2) < 0.01);
     }
     // Curved hodograph: linear speed shear u = 10 + 0.005*z with an
-    // off-line right-mover c = (12.5, -7.5). Closed form per pair:
-    // -cy * du = 7.5 * du, giving SRH01 = 18.75 and
-    // SRH03 = 18.75 + 28.125 + 37.5 = 84.375.
+    // off-line right-mover c = (12.5, -7.5). Rows at 1000 m and 3000 m AGL
+    // keep both nominal layers complete; closed form per pair is
+    // -cy * du = 7.5 * du, giving SRH01 = 28.2 and SRH03 = 103.3.
     {
         const std::vector<VadLevel> levels = {
             syntheticVadLevel(550.0, 11.25, 0.0), syntheticVadLevel(1050.0, 13.75, 0.0),
-            syntheticVadLevel(1800.0, 17.5, 0.0), syntheticVadLevel(2800.0, 22.5, 0.0)};
+            syntheticVadLevel(1300.0, 15.0, 0.0), syntheticVadLevel(1800.0, 17.5, 0.0),
+            syntheticVadLevel(2800.0, 22.5, 0.0), syntheticVadLevel(3300.0, 25.0, 0.0)};
         BunkersMotion motion;
         motion.valid = true;
         motion.weakShear = false;
@@ -1843,8 +1848,8 @@ void testSrh() {
         const auto srh = estimateSrh(levels, motion, 300.0, {});
         assert(srh.valid && srh.srh01Valid && srh.srh03Valid);
         assert(srh.quality == VadQuality::Good);
-        assert(std::abs(srh.srh01M2PerS2 - 18.75) < 1.5);
-        assert(std::abs(srh.srh03M2PerS2 - 84.38) < 3.0);
+        assert(std::abs(srh.srh01M2PerS2 - 28.2) < 1.5);
+        assert(std::abs(srh.srh03M2PerS2 - 103.3) < 3.0);
     }
     // Single row: no pair, no helicity.
     {
@@ -1955,7 +1960,8 @@ void testSounding() {
         sounding.stationId = "KOUN";
         sounding.validEpochSeconds = 1000;
         const double winds[][3] = {
-            {550.0, 11.25, 0.0}, {1050.0, 13.75, 0.0}, {1800.0, 17.5, 0.0}, {2800.0, 22.5, 0.0}};
+            {550.0, 11.25, 0.0}, {1050.0, 13.75, 0.0}, {1550.0, 15.0, 0.0},
+            {1800.0, 17.5, 0.0}, {2800.0, 22.5, 0.0}, {3550.0, 25.0, 0.0}};
         for (const auto& [msl, u, v] : winds) {
             SoundingLevel level;
             level.heightMslMeters = msl;
@@ -1968,9 +1974,9 @@ void testSounding() {
             sounding.levels.push_back(level);
         }
         const auto points = soundingWindPoints(sounding);
-        assert(points.size() == 4);
+        assert(points.size() == 6);
         assert(std::abs(points.front().aglMeters - 0.0) < 0.01);
-        assert(std::abs(points.back().aglMeters - 2250.0) < 0.01);
+        assert(std::abs(points.back().aglMeters - 3000.0) < 0.01);
         BunkersMotion motion;
         motion.valid = true;
         motion.weakShear = false;
@@ -1982,8 +1988,8 @@ void testSounding() {
         const auto srh = integrateSrhPoints(points, cx, cy, {});
         assert(srh.valid && srh.srh01Valid && srh.srh03Valid);
         assert(srh.quality == VadQuality::Good);
-        assert(std::abs(srh.srh01M2PerS2 - 18.75) < 1.5);
-        assert(std::abs(srh.srh03M2PerS2 - 84.38) < 3.0);
+        assert(std::abs(srh.srh01M2PerS2 - 28.2) < 1.5);
+        assert(std::abs(srh.srh03M2PerS2 - 103.3) < 3.0);
     }
     // Windless levels never steer: null winds are skipped, not zeroed.
     {
@@ -3413,7 +3419,7 @@ void testOdimDualPolFromRealDwdSweeps() {
             assert(ray.elevationNumber == 1);
             assert(std::fabs(ray.elevationDegrees - 0.802F) < 0.001F);
             assert(ray.gateCount == 600);
-            assert(ray.firstGateByProduct.at(index) == 0);
+            assert(ray.firstGateByProduct.at(index) == 125);  // rstart 0 + rscale/2
             assert(ray.gateSpacingByProduct.at(index) == 250);
             assert(ray.scaleByProduct.at(index) > 0.0F);
             for (const auto encoded : ray.fields.at(index)) {
@@ -3490,7 +3496,7 @@ void testOdimDualPolSpecShapedDataset() {
         // is 300, not 370.
         assert(std::fabs(r.azimuthDegrees - expectedAzimuth[ray]) < 0.01F);
         assert(r.gateCount == 4);
-        assert(r.firstGateByProduct.at(refIndex) == 0);
+        assert(r.firstGateByProduct.at(refIndex) == 250);  // rstart 0 + rscale/2
         assert(r.gateSpacingByProduct.at(refIndex) == 500);
         assert(r.has(ProductKind::Reflectivity));
         assert(r.has(ProductKind::DifferentialReflectivity));
@@ -4020,14 +4026,15 @@ void testHailTierBoundaries() {
 }
 
 void testHailCorePositive() {
-    // VIL 40 + ET 30 kft -> 40000/9144 = 4.37 g/m3, tier 2.
+    // VIL 40 + ET 30 kft MSL at KTLX (370 m) -> 40000/(9144-370) = 4.56 g/m3,
+    // tier 3. The density denominator is AGL.
     DecodedChunk chunk;
     chunk.radarId = "KTLX";
     chunk.rays.push_back(syntheticHailRay(90.0F, 40.0, 30.0, 60.0));
     const auto cores = detectHailCores(chunk, 35.333, -97.278, 370.0, {});
     assert(cores.size() == 1);
-    assert(cores.front().tier == 2);
-    assert(std::abs(cores.front().maxVildGPerCubicMeter - 4.37) < 0.05);
+    assert(cores.front().tier == 3);
+    assert(std::abs(cores.front().maxVildGPerCubicMeter - 4.56) < 0.05);
     assert(std::abs(cores.front().maxVilKgPerSquareMeter - 40.0) < 0.2);
     assert(std::abs(cores.front().maxReflectivityDbz - 60.0) < 0.6);
 }
@@ -4455,8 +4462,14 @@ void testVolumeBrickFillsBetweenTilts() {
 
     DecodedChunk chunk;
     chunk.radarId = "KTLX";
-    chunk.rays.push_back(makeRay(0.5F, 100, 50.0)); // ~1.5 km up at 100 km slant
-    chunk.rays.push_back(makeRay(5.0F, 100, 20.0)); // ~9.4 km up
+    // Real volumes number consecutive tilts. The fill rule bridges only
+    // adjacent sweep slots, so the test must not leave both rays at tilt 0.
+    DecodedRay lowRay = makeRay(0.5F, 100, 50.0); // ~1.5 km up at 100 km slant
+    lowRay.elevationNumber = 1;
+    chunk.rays.push_back(lowRay);
+    DecodedRay highRay = makeRay(5.0F, 100, 20.0); // ~9.4 km up
+    highRay.elevationNumber = 2;
+    chunk.rays.push_back(highRay);
 
     const double slant = gateCenterSlantRange(0, 1000, 100);
     const EnuPoint low = gateEnu(90.0, slant, 0.5);
@@ -4511,6 +4524,7 @@ void testVolumeBrickFillsBetweenTilts() {
     DecodedChunk withStranger = chunk;
     DecodedRay stranger = makeRay(10.0F, 20, 35.0);
     stranger.azimuthDegrees = 270.0F;
+    stranger.elevationNumber = 3;
     withStranger.rays.push_back(stranger);
     const VolumeBrick withStrangerBrick =
         buildVolumeBrick(withStranger, ProductKind::Reflectivity, dims);

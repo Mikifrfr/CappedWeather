@@ -168,6 +168,8 @@ int main(int argc, char** argv) {
         canvas.setObjectName(QStringLiteral("radarMap"));
         canvas.resize(size);
         canvas.show();
+        // honesty-allow: frames — the probe decodes the supplied test volume
+        // through the normal reader to measure the real CPU 3D render path.
         canvas.setDecodedChunk(decoded->decoded, QDateTime::currentDateTimeUtc());
         canvas.setProduct(product);
         // Explicit CPU: this run has always been the CPU reference, and the
@@ -275,6 +277,8 @@ int main(int argc, char** argv) {
     gpuPanel.setObjectName(QStringLiteral("radarMap"));
     gpuPanel.resize(size);
     gpuPanel.show();
+    // honesty-allow: frames — the probe decodes the supplied test volume
+    // through the normal reader to measure the resident GPU 3D path.
     gpuPanel.setDecodedChunk(decoded->decoded, QDateTime::currentDateTimeUtc());
     gpuPanel.setProduct(product);
     application.processEvents();
@@ -349,6 +353,8 @@ int main(int argc, char** argv) {
     canvas.setObjectName(QStringLiteral("radarMap"));
     canvas.resize(size);
     canvas.show();
+    // honesty-allow: frames — the probe decodes the supplied test volume
+    // through the normal reader to measure the CPU 3D reference path.
     canvas.setDecodedChunk(decoded->decoded, QDateTime::currentDateTimeUtc());
     canvas.setProduct(product);
     canvas.setVolume3dBackend(RadarMapCanvas::VolumeBackend::Cpu);

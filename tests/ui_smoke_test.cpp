@@ -2213,6 +2213,8 @@ static bool testVolume3dBoxDrag(QString* error) {
 
     RadarMapCanvas canvas;
     canvas.resize(1200, 800);
+    // honesty-allow: frames — synthetic brick fixture for the 3D GPU/CPU
+    // render smoke test; this is not observed radar data.
     canvas.setDecodedChunk(chunk, QDateTime::currentDateTimeUtc());
     canvas.setProduct(ProductKind::Reflectivity);
     canvas.setVolume3dMode(true);
@@ -7057,6 +7059,8 @@ LAT...LON 28128331 28218317 28288300 28188269 28128331
             }
             RadarMapCanvas panel;
             panel.resize(480, 300);
+            // honesty-allow: frames — synthetic reflectivity fixture for the
+            // per-panel 3D frame-time benchmark; no storm is represented.
             panel.setDecodedChunk(chunk, QDateTime::currentDateTimeUtc());
             panel.setProduct(ProductKind::Reflectivity);
             panel.setVolume3dBackend(RadarMapCanvas::VolumeBackend::Gpu);
