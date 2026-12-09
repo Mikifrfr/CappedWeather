@@ -215,19 +215,27 @@ def gate_frames(root: Path) -> tuple[list[Finding], list[AllowNote]]:
 
 PIPE_SUFFIXES = {".yml", ".yaml", ".sh", ".bash", ".zsh"}
 TEST_CMD_RE = re.compile(
-    r"(?:^|[;&]|\(|\bthen\b|\bdo\b)\s*(?:\./)?(?:[\w.-]+/)*"
+    r"(?<![\w.-])(?:\./)?(?:[\w.-]+/)*"
     r"(?:cappedweather_[a-z0-9_]*tests|ctest|run_m5_suite\.py|m5_verify\.py)\b"
 )
 PIPEFAIL_RE = re.compile(r"pipefail")
 PIPE_STATUS_RE = re.compile(r"\$\?")
+RUN_PREFIX_RE = re.compile(r"^\s*(?:-\s+)?run:\s*")
+
+
+def _scrub_quotes(line: str) -> str:
+    """Blank quoted strings so literal test names in arguments are not commands."""
+    scrubbed = re.sub(r"'[^']*'", "''", line)
+    return re.sub(r'"[^"]*"', '""', scrubbed)
+
+
+def _match_test_command(line: str) -> re.Match[str] | None:
+    return TEST_CMD_RE.search(RUN_PREFIX_RE.sub("", _scrub_quotes(line)))
 
 
 def _single_pipe(line: str) -> bool:
     """True when the line contains a shell pipe (not ||, not inside a string)."""
-    # Strip the common quoted-string cases that would otherwise look like pipes.
-    scrubbed = re.sub(r"'[^']*'", "''", line)
-    scrubbed = re.sub(r'"[^"]*"', '""', scrubbed)
-    return "|" in scrubbed.replace("||", "")
+    return "|" in _scrub_quotes(line).replace("||", "")
 
 
 def _workflow_run_blocks(lines: list[str]) -> list[tuple[int, int]]:
@@ -281,7 +289,7 @@ def gate_exitcode(root: Path) -> tuple[list[Finding], int]:
                 line = lines[idx]
                 if line.lstrip().startswith("#"):
                     continue
-                if not TEST_CMD_RE.search(line) or not _single_pipe(line):
+                if not _match_test_command(line) or not _single_pipe(line):
                     continue
                 if "PIPESTATUS" in line:
                     continue
