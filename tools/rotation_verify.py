@@ -312,7 +312,7 @@ def main() -> int:
     p.add_argument("--reports", type=pathlib.Path)
     p.add_argument("--convective-date")
     p.add_argument("--phenomena", default="TO")
-    p.add_argument("--kinds", default="TVS,MESO,ROT")
+    p.add_argument("--kinds", default="TVS,MESO")
     p.add_argument("--report-kind", default="tornado", choices=("tornado", "wind", "hail"),
                    help="which SPC report section --reports scores")
     p.add_argument("--min-size-in", type=float, default=0.0,

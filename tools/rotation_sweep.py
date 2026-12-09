@@ -38,8 +38,8 @@ def main() -> int:
     p.add_argument("--min-reflect", default="20,30,35")
     p.add_argument("--max-dv", default="120")
     p.add_argument("--nyquist", default="28")
-    p.add_argument("--same-sign-boost", default="1.8",
-                   help="comma list; 0 disables the same-sign path")
+    p.add_argument("--same-sign-boost", default="0,1.8",
+                   help="comma list; 0 (the shipped default) disables the same-sign path")
     p.add_argument("--min-gate", default="5")
     p.add_argument("--single-tilt-tvs", default="0",
                    help="comma list of 0/1")
