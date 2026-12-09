@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <optional>
 
@@ -152,13 +153,20 @@ BrightBandEstimate estimateBrightBand(const DecodedChunk& chunk, const double ra
         estimate.azimuthCoverageDegrees < kMinCoverageDegrees) {
         return estimate;
     }
-    std::sort(heights.begin(), heights.end());
-    const auto at = [&](double fraction) {
-        return heights.at(static_cast<std::size_t>(fraction * (heights.size() - 1)));
+    // Only three order statistics are read: select each in O(n) instead of a
+    // full sort of the (often 10^5-10^6 gate) height list.
+    const auto quantile = [&heights](const double fraction) {
+        const auto index = static_cast<std::size_t>(
+            fraction * static_cast<double>(heights.size() - 1));
+        std::nth_element(heights.begin(),
+                         heights.begin() + static_cast<std::ptrdiff_t>(index), heights.end());
+        return heights[index];
     };
-    const double median = at(0.5);
+    const double q25 = quantile(0.25);
+    const double median = quantile(0.50);
+    const double q75 = quantile(0.75);
     estimate.heightMslMeters = median;
-    estimate.iqrMeters = at(0.75) - at(0.25);
+    estimate.iqrMeters = q75 - q25;
     if (!std::isfinite(median) || !std::isfinite(estimate.iqrMeters)) return estimate;
     estimate.valid = true;
     if (estimate.gateCount >= kGoodGateCount &&
