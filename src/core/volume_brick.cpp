@@ -97,6 +97,14 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
     const auto productIndex = static_cast<std::size_t>(product);
     const ProductDescriptor& descriptor = productDescriptor(product);
     const double span = descriptor.maximum - descriptor.minimum;
+    // Collision policy. Reflectivity keeps the strongest return: a storm core
+    // must survive overlapping gates. Every other product keeps the first gate
+    // that lands in the voxel. Max is wrong for them (it hides a low-CC debris
+    // gate under a meteorological one and keeps the most outbound velocity or
+    // the largest positive ZDR/KDP), while "first" is deterministic for a given
+    // chunk: gates within a ray are ordered near to far, so the nearest gate of
+    // the first ray covering the voxel wins without a per-voxel range table.
+    const bool strongestWins = product == ProductKind::Reflectivity;
 
     // Sweep identity. Each ray's decoder elevation number is the tilt id
     // (Message 31 rejects rays without one; ODIM numbers its sweeps), so
@@ -170,11 +178,11 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
             if (brick.present[flat] == 0) {
                 brick.present[flat] = 1;
                 ++brick.measuredVoxels;
-            }
-            // max wins: storm stays visible. The sweep recorded is the one that
-            // won, so a low value from another tilt cannot claim the voxel and
-            // stop the fill.
-            if (quantized >= brick.value[flat]) {
+                brick.value[flat] = quantized;
+                measuredSweep[flat] = sweep;
+            } else if (strongestWins && quantized >= brick.value[flat]) {
+                // The sweep recorded is the one that won, so a low value from
+                // another tilt cannot claim the voxel and stop the fill.
                 brick.value[flat] = quantized;
                 measuredSweep[flat] = sweep;
             }
