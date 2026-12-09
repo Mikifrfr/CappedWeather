@@ -232,6 +232,10 @@ std::optional<float> sampleBrickNearest(const VolumeBrick& brick, const double x
                                         const double yMeters, const double zMeters) {
     const auto index = brickIndexOf(brick, xMeters, yMeters, zMeters);
     if (!index.has_value()) return std::nullopt;
+    // Hand-built bricks may be smaller than nx*ny*nz prefers; never index past
+    // the vectors they actually carry.
+    if (index->flat >= brick.present.size() || index->flat >= brick.value.size())
+        return std::nullopt;
     if (brick.present[index->flat] == 0) return std::nullopt;
     return static_cast<float>(brick.value[index->flat]) / 255.0F;
 }
@@ -269,6 +273,7 @@ std::optional<BrickSample> sampleBrickTrilinear(const VolumeBrick& brick, const 
                 const std::size_t flat = (static_cast<std::size_t>(sz) * static_cast<std::size_t>(brick.ny) +
                                           static_cast<std::size_t>(sy)) * static_cast<std::size_t>(brick.nx) +
                                          static_cast<std::size_t>(sx);
+                if (flat >= brick.present.size() || flat >= brick.value.size()) continue;
                 if (brick.present[flat] == 0) continue;
                 const double wx = dx == 0 ? 1.0 - tx : tx;
                 const double wy = dy == 0 ? 1.0 - ty : ty;
