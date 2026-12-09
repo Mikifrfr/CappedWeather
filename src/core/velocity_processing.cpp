@@ -31,22 +31,29 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
     for (std::size_t rayIndex = 0; rayIndex < chunk.rays.size(); ++rayIndex) {
         const auto& ray = chunk.rays[rayIndex];
         if (!ray.has(ProductKind::Velocity)) continue;
-        const auto& encodedValues = ray.fields.at(velocityIndex);
+        const auto& encodedValues = ray.fields[velocityIndex];
         auto& values = result[rayIndex];
         values.assign(encodedValues.size(), missing);
+        // Hoist calibration out of the gate loop: nativeValue()'s validation
+        // and std::array::at() bounds checks otherwise run per gate across
+        // millions of gates and block vectorization.
+        const float scale = ray.scaleByProduct[velocityIndex];
+        const float offset = ray.offsetByProduct[velocityIndex];
+        const bool calibrationValid =
+            std::isfinite(scale) && scale > 0.0F && std::isfinite(offset);
         double previous = missing;
         const double nyquist = rayNyquist(ray);
         const double interval = nyquist * 2.0;
         for (std::size_t gate = 0; gate < encodedValues.size(); ++gate) {
-            const auto native = nativeValue(encodedValues[gate], ray.scaleByProduct.at(velocityIndex),
-                                            ray.offsetByProduct.at(velocityIndex));
-            if (!native) {
+            const std::uint16_t encoded = encodedValues[gate];
+            if (encoded <= 1 || !calibrationValid) {
                 // Missing/range-folded gate: the next valid gate must not be
                 // unfolded against a stale pre-gap value.
                 previous = missing;
                 continue;
             }
-            const double raw = *native;
+            const double raw = (static_cast<double>(encoded) - static_cast<double>(offset)) /
+                               static_cast<double>(scale);
             double value = raw;
             if (options.mode != VelocityProcessingMode::Native) {
                 if (std::abs(raw) > nyquist) {
