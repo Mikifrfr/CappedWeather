@@ -85,7 +85,7 @@ std::vector<ShearCell> computeShearGrid(
                     if (!rv || *rv < config.minReflectivityDbz) continue;
                 }
                 // Least-squares fit V = a + shear * x over the window.
-                double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
+                double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0, sumYY = 0.0;
                 int samples = 0;
                 for (int dr = -config.azimuthHalfWindow; dr <= config.azimuthHalfWindow; ++dr) {
                     const int rj = ri + dr;
@@ -109,6 +109,7 @@ std::vector<ShearCell> computeShearGrid(
                         sumY += y;
                         sumXX += x * x;
                         sumXY += x * y;
+                        sumYY += static_cast<double>(y) * y;
                         ++samples;
                     }
                 }
@@ -117,32 +118,23 @@ std::vector<ShearCell> computeShearGrid(
                 const double meanY = sumY / samples;
                 const double varX = sumXX - sumX * meanX;
                 if (varX <= 0.0) continue;
-                const double shear = (sumXY - sumX * meanY) / varX;
-                if (std::abs(shear) < config.minShearPerSecond) continue;
-                // Residual rejects folded windows (a fold blows RMSE).
-                double sse = 0.0;
-                int rcount = 0;
-                for (int dr = -config.azimuthHalfWindow; dr <= config.azimuthHalfWindow; ++dr) {
-                    const int rj = ri + dr;
-                    if (rj < 0 || rj >= n) continue;
-                    const std::size_t nRayIdx = rays[rj];
-                    const auto& nRay = chunk.rays[nRayIdx];
-                    const auto& nVel = dealiasedVelocity[nRayIdx];
-                    const double dAzDeg = signedAzDiffDeg(nRay.azimuthDegrees, ray.azimuthDegrees);
-                    const double xBase = slant * dAzDeg * kPi / 180.0;
-                    for (int dg = -config.rangeHalfWindow; dg <= config.rangeHalfWindow; ++dg) {
-                        const long g2 = static_cast<long>(gate) + dg;
-                        if (g2 < 0 || g2 >= static_cast<long>(nVel.size())) continue;
-                        const float y = nVel[static_cast<std::size_t>(g2)];
-                        if (!std::isfinite(y)) continue;
-                        const double pred = meanY + shear * (xBase - meanX);
-                        const double r = static_cast<double>(y) - pred;
-                        sse += r * r;
-                        ++rcount;
-                    }
-                }
-                const double rmse = rcount > 0 ? std::sqrt(sse / rcount) : 1e9;
-                if (rmse > config.maxResidualMetersPerSecond) continue;
+                const double covXY = sumXY - sumX * meanY;
+                const double shear = covXY / varX;
+                // At close range one bin subtends a tiny arc, so sub-m/s
+                // velocity noise reads as large shear. Floor it to half a
+                // metre per second across one beam width.
+                const double beamArcMeters =
+                    slant * std::max(0.1, static_cast<double>(ray.azimuthResolutionDegrees)) *
+                    kPi / 180.0;
+                const double minShear =
+                    std::max(config.minShearPerSecond, 0.5 / beamArcMeters);
+                if (!std::isfinite(shear) || std::abs(shear) < minShear) continue;
+                // Residual rejects folded windows (a fold blows RMSE). The
+                // window sums above already carry everything needed:
+                // SSE = Syy - shear * Sxy (centered), so no second scan.
+                const double sse = (sumYY - sumY * meanY) - shear * covXY;
+                const double rmse = std::sqrt(std::max(0.0, sse) / samples);
+                if (!std::isfinite(rmse) || rmse > config.maxResidualMetersPerSecond) continue;
 
                 const auto beam = standardBeamGeometry(std::max(0.0, slant),
                                                        ray.elevationDegrees);
