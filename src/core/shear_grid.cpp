@@ -38,7 +38,11 @@ std::vector<ShearCell> computeShearGrid(
     }
     for (auto& [elev, rays] : tilts) {
         std::sort(rays.begin(), rays.end(), [&chunk](std::size_t a, std::size_t b) {
-            return chunk.rays[a].azimuthDegrees < chunk.rays[b].azimuthDegrees;
+            const double azimuthA = chunk.rays[a].azimuthDegrees;
+            const double azimuthB = chunk.rays[b].azimuthDegrees;
+            if (!std::isfinite(azimuthA)) return false;
+            if (!std::isfinite(azimuthB)) return true;
+            return azimuthA < azimuthB;
         });
     }
 
@@ -177,7 +181,11 @@ std::vector<ShearPeak> detectShearPeaks(
     std::map<std::uint8_t, std::vector<ShearCell>> peaksByTilt;
     for (auto& [elev, group] : cellsByTilt) {
         std::sort(group.begin(), group.end(), [](const ShearCell& a, const ShearCell& b) {
-            return std::abs(a.shearPerSecond) > std::abs(b.shearPerSecond);
+            const double left = std::abs(a.shearPerSecond);
+            const double right = std::abs(b.shearPerSecond);
+            if (!std::isfinite(left)) return false;
+            if (!std::isfinite(right)) return true;
+            return left > right;
         });
         std::vector<ShearCell> peaks;
         for (const auto& c : group) {
@@ -248,7 +256,11 @@ std::vector<ShearPeak> detectShearPeaks(
         out.push_back(peak);
     }
     std::sort(out.begin(), out.end(), [](const ShearPeak& a, const ShearPeak& b) {
-        return std::abs(a.shearPerSecond) > std::abs(b.shearPerSecond);
+        const double left = std::abs(a.shearPerSecond);
+        const double right = std::abs(b.shearPerSecond);
+        if (!std::isfinite(left)) return false;
+        if (!std::isfinite(right)) return true;
+        return left > right;
     });
     if (static_cast<int>(out.size()) > config.maxDetections)
         out.resize(static_cast<std::size_t>(config.maxDetections));

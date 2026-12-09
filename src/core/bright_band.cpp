@@ -19,6 +19,9 @@ constexpr std::size_t kMinGates = 60;
 constexpr double kMinCoverageDegrees = 90.0;
 
 double ringCoverage(std::vector<double> azimuths) {
+    azimuths.erase(std::remove_if(azimuths.begin(), azimuths.end(),
+                                  [](const double azimuth) { return !std::isfinite(azimuth); }),
+                   azimuths.end());
     if (azimuths.empty()) return 0.0;
     for (auto& azimuth : azimuths) {
         azimuth = std::fmod(azimuth, 360.0);

@@ -50,6 +50,13 @@ SrhEstimate integrateSrhPoints(std::vector<SrhWindPoint> points, const double cx
                                const double cyMps, const SrhConfig config) {
     SrhEstimate estimate;
     if (!std::isfinite(cxMps) || !std::isfinite(cyMps)) return estimate;
+    points.erase(std::remove_if(points.begin(), points.end(),
+                                [](const SrhWindPoint& point) {
+                                    return !std::isfinite(point.aglMeters) ||
+                                           !std::isfinite(point.uMps) ||
+                                           !std::isfinite(point.vMps);
+                                }),
+                 points.end());
     std::sort(points.begin(), points.end(),
               [](const SrhWindPoint& a, const SrhWindPoint& b) { return a.aglMeters < b.aglMeters; });
     const auto layerSrh = [&](const double topAgl, const double minSpan, const int minPairs,

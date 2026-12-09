@@ -34,6 +34,7 @@ std::vector<TbssDetection> detectTbss(const DecodedChunk& chunk, const double ra
 
     for (const auto& ray : chunk.rays) {
         if (!ray.has(ProductKind::Reflectivity)) continue;
+        if (!std::isfinite(ray.azimuthDegrees)) continue;
         const auto& field = ray.fields.at(refIndex);
         if (field.empty()) continue;
         const auto spacing = ray.gateSpacingByProduct.at(refIndex);

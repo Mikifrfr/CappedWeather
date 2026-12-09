@@ -101,12 +101,20 @@ std::vector<Tilt> reflectivityTilts(const DecodedChunk& chunk) {
         double totalElevation = 0.0;
         for (const auto index : indexes) totalElevation += chunk.rays.at(index).elevationDegrees;
         std::sort(indexes.begin(), indexes.end(), [&chunk](const auto left, const auto right) {
-            return chunk.rays.at(left).azimuthDegrees < chunk.rays.at(right).azimuthDegrees;
+            const double leftAzimuth = chunk.rays.at(left).azimuthDegrees;
+            const double rightAzimuth = chunk.rays.at(right).azimuthDegrees;
+            if (!std::isfinite(leftAzimuth)) return false;
+            if (!std::isfinite(rightAzimuth)) return true;
+            return leftAzimuth < rightAzimuth;
         });
         tilts.push_back({number, totalElevation / static_cast<double>(indexes.size()),
                          std::move(indexes)});
     }
     std::sort(tilts.begin(), tilts.end(), [](const Tilt& left, const Tilt& right) {
+        const bool leftFinite = std::isfinite(left.meanElevationDegrees);
+        const bool rightFinite = std::isfinite(right.meanElevationDegrees);
+        if (!leftFinite) return false;
+        if (!rightFinite) return true;
         if (left.meanElevationDegrees != right.meanElevationDegrees)
             return left.meanElevationDegrees < right.meanElevationDegrees;
         return left.elevationNumber < right.elevationNumber;

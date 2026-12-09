@@ -74,7 +74,11 @@ std::vector<CirculationDetection> detectCirculations(
     }
     for (auto& [elev, rays] : tilts) {
         std::sort(rays.begin(), rays.end(), [&chunk](std::size_t a, std::size_t b) {
-            return chunk.rays[a].azimuthDegrees < chunk.rays[b].azimuthDegrees;
+            const double azimuthA = chunk.rays[a].azimuthDegrees;
+            const double azimuthB = chunk.rays[b].azimuthDegrees;
+            if (!std::isfinite(azimuthA)) return false;
+            if (!std::isfinite(azimuthB)) return true;
+            return azimuthA < azimuthB;
         });
     }
 
