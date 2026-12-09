@@ -1995,21 +1995,39 @@ std::vector<RgbaStop> RadarMapCanvas::volumeTransferStops(const ProductKind prod
     // 256-entry LUT, so the 2D map, CPU 3D and GPU 3D cannot drift in colour.
     std::vector<RgbaStop> stops;
     stops.reserve(48);
-    const auto rampAlpha = [](double v01, bool folds) {
-        const double t = folds ? std::fabs(v01 - 0.5) * 2.0 : v01;
-        const double edge0 = folds ? 0.12 : 0.24;
-        const double edge1 = folds ? 0.50 : 0.60;
+    const auto smoothRamp = [](const double t, const double edge0, const double edge1) {
         const double s = std::clamp((t - edge0) / (edge1 - edge0), 0.0, 1.0);
-        return (s * s * (3.0 - 2.0 * s)) * (folds ? 0.85 : 0.92);
+        return s * s * (3.0 - 2.0 * s);
     };
-    const bool folds = product == ProductKind::Velocity;
+    const auto rampAlpha = [&smoothRamp](const double v01, const ProductKind kind) {
+        switch (kind) {
+        case ProductKind::CorrelationCoefficient:
+            // Low CC is the interesting signal in 3D (debris, hail, non-met
+            // gates); the old rising ramp hid every CC below ~0.25. Invert it
+            // so the drop-out is opaque and homogeneous precip fades out.
+            return smoothRamp(1.0 - v01, 0.05, 0.55) * 0.92;
+        case ProductKind::Velocity:
+            // Folded ramp: both inbound and outbound extremes carry weight.
+            return smoothRamp(std::fabs(v01 - 0.5) * 2.0, 0.12, 0.50) * 0.85;
+        case ProductKind::DifferentialReflectivity:
+            // ZDR is signed around 0 dB (normalized 0.5): negative debris and
+            // positive hail cores both deserve volume opacity.
+            return smoothRamp(std::fabs(v01 - 0.5) * 2.0, 0.12, 0.50) * 0.88;
+        case ProductKind::SpecificDifferentialPhase:
+            // KDP's physical zero is 1/3 of the -10..20 deg/km palette span,
+            // not the palette midpoint; keep both signs visible.
+            return smoothRamp(std::fabs(v01 - (1.0 / 3.0)) * 2.0, 0.12, 0.50) * 0.88;
+        default:
+            return smoothRamp(v01, 0.24, 0.60) * 0.92;
+        }
+    };
     for (int stop = 0; stop < 48; ++stop) {
         const double normalized = static_cast<double>(stop) / 47.0;
         const QColor color = productColor(product, normalized, palette, 100, custom);
         stops.push_back({static_cast<float>(normalized), static_cast<float>(color.redF()),
                          static_cast<float>(color.greenF()),
                          static_cast<float>(color.blueF()),
-                         static_cast<float>(rampAlpha(normalized, folds))});
+                         static_cast<float>(rampAlpha(normalized, product))});
     }
     return stops;
 }
