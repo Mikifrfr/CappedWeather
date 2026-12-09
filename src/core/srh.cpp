@@ -8,6 +8,9 @@ namespace cappedweather {
 namespace {
 
 constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+// A layer labelled 0-3 km must actually reach near 3 km; two rows topping
+// out at 2.5 km are a truncated layer, not a 0-3 km SRH.
+constexpr double kLayerTopToleranceMeters = 250.0;
 
 }  // namespace
 
@@ -77,7 +80,8 @@ SrhEstimate integrateSrhPoints(std::vector<SrhWindPoint> points, const double cx
             top = points[i + 1].aglMeters;
             ++pairs;
         }
-        if (pairs >= minPairs && top - bottom >= minSpan && std::isfinite(srh)) {
+        if (pairs >= minPairs && top - bottom >= minSpan &&
+            top >= topAgl - kLayerTopToleranceMeters && std::isfinite(srh)) {
             layerValid = true;
             return srh;
         }
