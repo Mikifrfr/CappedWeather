@@ -26,6 +26,21 @@
       "coverage_windows": [
         ["2025-05-18T22:00:00Z", "2025-05-19T04:30:00Z"]
       ]
+    },
+    {
+      "id": "2025-05-17-quiet-control",
+      "glm_dir": "data/glm/20250517",
+      "phenomena": ["TO", "SV"],
+      "lead_min": 0,
+      "lead_max": 120,
+      "radius_km": 35,
+      "domain_margin_deg": 1.0,
+      "coverage_windows": [
+        ["2025-05-17T18:00:00Z", "2025-05-18T00:00:00Z"]
+      ],
+      "null_case": true,
+      "expect_no_truth": true,
+      "notes": "Quiet negative control: no TO/SV warnings in this window, so every jump is a false alarm. POD is undefined and reported as 0."
     }
   ]
 }

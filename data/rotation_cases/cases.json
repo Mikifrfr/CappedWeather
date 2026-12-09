@@ -39,6 +39,19 @@
       "spc_file": "110427_rpts.csv",
       "convective_date": "2011-04-27",
       "notes": "Super Outbreak. Hackleburg EF5 ~20:15Z, Harvest/Hazel Green later. Multiple tornadoes + null storms in one window; good FAR test."
+    },
+    {
+      "id": "20250517-kddc-quiet",
+      "radar": "KDDC",
+      "radar_lat": 37.7608,
+      "radar_lon": -99.9688,
+      "radar_elev_m": 789.0,
+      "window_start": "2025-05-17T18:00:00Z",
+      "window_end": "2025-05-17T22:00:00Z",
+      "max_volumes": 16,
+      "null_case": true,
+      "expect_no_truth": true,
+      "notes": "Quiet negative control: no TOR warnings or tornado reports in this window, so every TVS/MESO detection is a false alarm. POD is undefined and reported as 0."
     }
   ]
 }

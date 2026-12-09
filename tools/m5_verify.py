@@ -53,7 +53,7 @@ def parse_time(value: str) -> dt.datetime:
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 
 
-def load_jumps(path: pathlib.Path) -> list[Jump]:
+def load_jumps(path: pathlib.Path, allow_empty: bool = False) -> list[Jump]:
     with path.open(newline="", encoding="utf-8") as stream:
         rows = csv.DictReader(stream)
         jumps = [
@@ -61,7 +61,7 @@ def load_jumps(path: pathlib.Path) -> list[Jump]:
                  float(row["sigma_level"]), float(row["flash_rate_per_min"]))
             for row in rows if row["kind"].strip() == "JUMP_START"
         ]
-    if not jumps:
+    if not jumps and not allow_empty:
         raise ValueError(f"{path}: no JUMP_START rows")
     return jumps
 
@@ -145,9 +145,16 @@ def warning_bounds(warnings: list[Warning], margin_deg: float) -> tuple[float, f
 
 def verify(jumps: list[Jump], warnings: list[Warning], lead_min: float = 0.0,
            lead_max: float = 120.0, radius_km: float = 35.0,
-           domain_margin_deg: float = 1.0) -> Metrics:
+           domain_margin_deg: float = 1.0, null_case: bool = False) -> Metrics:
     if not warnings:
-        raise ValueError("warning set is empty")
+        if not null_case:
+            raise ValueError("warning set is empty")
+        # Quiet control: no warning truth; every jump is a false alarm and POD
+        # is undefined (reported as 0 so the JSON shape stays stable).
+        false_alarms = len(jumps)
+        return Metrics(0, 0, 0, len(jumps), 0, false_alarms, 0.0,
+                       false_alarms / len(jumps) if jumps else 0.0, 0.0,
+                       None, None, None)
     if not jumps:
         raise ValueError("jump set is empty")
     bounds = warning_bounds(warnings, domain_margin_deg)
@@ -191,11 +198,15 @@ def main() -> int:
     parser.add_argument("--lead-max", type=float, default=120.0)
     parser.add_argument("--radius-km", type=float, default=35.0)
     parser.add_argument("--domain-margin-deg", type=float, default=1.0)
+    parser.add_argument("--null-case", action="store_true",
+                        help="explicit quiet control: allow empty truth/jumps and score FAR only")
     parser.add_argument("--json-out", type=pathlib.Path)
     args = parser.parse_args()
     phenomena = {item.strip().upper() for item in args.phenomena.split(",") if item.strip()}
-    metrics = verify(load_jumps(args.events), load_warnings(args.warnings, phenomena),
-                     args.lead_min, args.lead_max, args.radius_km, args.domain_margin_deg)
+    metrics = verify(load_jumps(args.events, allow_empty=args.null_case),
+                     load_warnings(args.warnings, phenomena),
+                     args.lead_min, args.lead_max, args.radius_km, args.domain_margin_deg,
+                     null_case=args.null_case)
     payload = asdict(metrics)
     print(json.dumps(payload, indent=2))
     if args.json_out:

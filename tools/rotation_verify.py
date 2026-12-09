@@ -109,8 +109,8 @@ def _detection_float(row: dict, field: str, path: pathlib.Path, line: int,
 
 
 def load_detections(path: pathlib.Path, kinds: set[str],
-                    window: tuple[dt.datetime | None, dt.datetime | None] = (None, None)
-                    ) -> list[Detection]:
+                    window: tuple[dt.datetime | None, dt.datetime | None] = (None, None),
+                    allow_empty: bool = False) -> list[Detection]:
     out = []
     with path.open(newline="", encoding="utf-8") as stream:
         for line, row in enumerate(csv.DictReader(stream), 2):
@@ -134,9 +134,12 @@ def load_detections(path: pathlib.Path, kinds: set[str],
                     f"{path}:{line}: {kind} delta_v_mps must be a cyclonic (positive) value"
                 )
             out.append(Detection(when, kind, lat, lon))
-    if not out:
+    if not out and not allow_empty:
         raise ValueError(f"{path}: no detections for kinds {','.join(sorted(kinds))}")
-    return sorted((d for d in out if in_window(d.time, window)), key=lambda d: d.time)
+    detections = sorted((d for d in out if in_window(d.time, window)), key=lambda d: d.time)
+    if not detections and not allow_empty:
+        raise ValueError(f"{path}: no detections inside the requested window")
+    return detections
 
 
 def geometry_polygons(geometry: dict) -> list[list[tuple[float, float]]]:
@@ -275,9 +278,19 @@ def dist_to_event_km(det: Detection, ev: Event) -> float:
 
 
 def verify(dets: list[Detection], events: list[Event], lead_min: float = 0.0,
-           lead_max: float = 45.0, radius_km: float = 15.0) -> Metrics:
+           lead_max: float = 45.0, radius_km: float = 15.0,
+           null_case: bool = False) -> Metrics:
     if not events:
-        raise ValueError("event set is empty")
+        if not null_case:
+            raise ValueError("event set is empty")
+        # Quiet control: there is no truth to hit; every eligible detection is
+        # a false alarm and POD is undefined (reported as 0 for a stable JSON shape).
+        false_alarms = len(dets)
+        return Metrics(0, 0, 0, len(dets), 0, false_alarms, 0.0,
+                       false_alarms / len(dets) if dets else 0.0, 0.0,
+                       None, None, None)
+    if not dets:
+        raise ValueError("detection set is empty")
     first = min(e.time for e in events) - dt.timedelta(minutes=lead_max)
     last = max(e.time for e in events) - dt.timedelta(minutes=lead_min)
     eligible = [d for d in dets if first <= d.time <= last]
@@ -327,6 +340,8 @@ def main() -> int:
                    help="ISO UTC start of the replay window (inclusive)")
     p.add_argument("--window-end", default=None,
                    help="ISO UTC end of the replay window (exclusive)")
+    p.add_argument("--null-case", action="store_true",
+                   help="explicit quiet control: allow empty truth/detections and score FAR only")
     p.add_argument("--json-out", type=pathlib.Path)
     args = p.parse_args()
     try:
@@ -334,17 +349,23 @@ def main() -> int:
     except ValueError as exc:
         p.error(str(exc))
     kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
-    dets = load_detections(args.detections, kinds, window)
+    dets = load_detections(args.detections, kinds, window, allow_empty=args.null_case)
     events: list[Event] = []
     if args.warnings:
-        events += load_warnings(args.warnings,
-                                {s.strip().upper() for s in args.phenomena.split(",") if s.strip()},
-                                window)
+        loaded = load_warnings(args.warnings,
+                               {s.strip().upper() for s in args.phenomena.split(",") if s.strip()},
+                               window)
+        if not loaded and not args.null_case:
+            p.error(f"no warning events loaded from {args.warnings}")
+        events += loaded
     if args.reports:
         if not args.convective_date:
             p.error("--convective-date is required with --reports")
         cd = dt.date.fromisoformat(args.convective_date)
-        events += load_reports(args.reports, cd, args.report_kind, args.min_size_in, window)
+        loaded = load_reports(args.reports, cd, args.report_kind, args.min_size_in, window)
+        if not loaded and not args.null_case:
+            p.error(f"no SPC {args.report_kind} reports loaded from {args.reports}")
+        events += loaded
     if args.radar:
         try:
             rlat, rlon = (float(x) for x in args.radar.split(","))
@@ -374,10 +395,11 @@ def main() -> int:
         events = kept
         print(f"radar filter: {before} -> {len(events)} events within "
               f"{args.max_range_km:g} km", flush=True)
-    if not events:
-        p.error("no events loaded (pass --warnings and/or --reports)")
+    if not events and not args.null_case:
+        p.error("no events loaded (pass --warnings and/or --reports, or --null-case)")
     events.sort(key=lambda e: e.time)
-    m = verify(dets, events, args.lead_min, args.lead_max, args.radius_km)
+    m = verify(dets, events, args.lead_min, args.lead_max, args.radius_km,
+               null_case=args.null_case)
     print(json.dumps(asdict(m), indent=2))
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

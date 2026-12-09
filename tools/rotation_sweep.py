@@ -56,11 +56,16 @@ def main() -> int:
 
     case = json.loads((args.case / ".." / "cases.json").read_text(encoding="utf-8"))
     cfg = next(c for c in case["cases"] if c["id"] == args.case.name)
+    null_case = bool(cfg.get("null_case") or cfg.get("expect_no_truth"))
     window = parse_window(cfg.get("window_start"), cfg.get("window_end"))
     warnings_path = args.case / "warnings.geojson"
     reports_path = args.case / "spc_rpts.csv"
     warnings = load_warnings(warnings_path, {"TO"}, window) if warnings_path.exists() else []
     reports = []
+    if warnings_path.exists() and not warnings and not null_case:
+        print(f"{args.case.name}: warnings file has no TOR events in the case window; "
+              "refusing to score", file=sys.stderr)
+        return 2
     rlat, rlon = cfg["radar_lat"], cfg["radar_lon"]
     from rotation_verify import haversine_km
     if warnings:
@@ -78,12 +83,20 @@ def main() -> int:
         warnings = kept
     if reports_path.exists():
         import datetime as dt
+        if not cfg.get("convective_date"):
+            print(f"{args.case.name}: reports present but no convective_date in cases.json",
+                  file=sys.stderr)
+            return 2
         reports = load_reports(reports_path, dt.date.fromisoformat(cfg["convective_date"]),
                                window=window)
+        if not reports and not null_case:
+            print(f"{args.case.name}: SPC reports file has no events in the case window; "
+                  "refusing to score", file=sys.stderr)
+            return 2
         reports = [e for e in reports
                    if e.lat is not None and haversine_km(rlat, rlon, e.lat, e.lon) <= 150.0]
     print(f"truth: {len(warnings)} TOR warnings, {len(reports)} domain SPC tornado reports")
-    if not warnings and not reports:
+    if not warnings and not reports and not null_case:
         print(f"{args.case.name}: no truth events in the case window; refusing to score",
               file=sys.stderr)
         return 2
@@ -116,21 +129,29 @@ def main() -> int:
         with det_path.open("w", encoding="utf-8", newline="") as stream:
             subprocess.run(cmd, stdout=stream, check=True, env=env)
         kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
-        dets = load_detections(det_path, kinds, window)
+        dets = load_detections(det_path, kinds, window, allow_empty=null_case)
         row: dict = {"meso_dv": meso, "tvs_dv": tvs, "min_reflect": ref, "max_dv": maxdv,
                      "same_sign_boost": ssb, "min_gate": mingate,
                      "single_tilt_tvs": sttvs, "rot_span": rotspan, "rot_shear": rotshear,
                      "detections": len(dets), "tag": tag}
-        for name, events in (("warn", warnings), ("spc", reports)):
-            if not events:
-                continue
-            m = verify(dets, events, args.lead_min, args.lead_max, args.radius_km)
-            row[f"{name}_pod"] = m.pod
-            row[f"{name}_far"] = m.far
-            row[f"{name}_csi"] = m.csi
-            row[f"{name}_hits"] = m.hits
-            row[f"{name}_events"] = m.events
-            row[f"{name}_lead_median"] = m.lead_median
+        if null_case:
+            row["null_case"] = True
+        if not warnings and not reports:
+            m = verify(dets, [], args.lead_min, args.lead_max, args.radius_km, null_case=True)
+            row["null_pod"] = m.pod
+            row["null_far"] = m.far
+            row["null_detections"] = m.eligible_detections
+        else:
+            for name, events in (("warn", warnings), ("spc", reports)):
+                if not events:
+                    continue
+                m = verify(dets, events, args.lead_min, args.lead_max, args.radius_km)
+                row[f"{name}_pod"] = m.pod
+                row[f"{name}_far"] = m.far
+                row[f"{name}_csi"] = m.csi
+                row[f"{name}_hits"] = m.hits
+                row[f"{name}_events"] = m.events
+                row[f"{name}_lead_median"] = m.lead_median
         # Rank key: warning CSI first (richer truth: 9 polygons vs 2 reports).
         results.append(row)
         print(f"{tag}: n={len(dets)} "

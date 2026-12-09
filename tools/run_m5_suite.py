@@ -45,6 +45,7 @@ def main() -> int:
         case_lead_medians = []
         case_results = []
         for case in cases:
+            null_case = bool(case.get("null_case") or case.get("expect_no_truth"))
             event_path = args.output / f"{case['id']}-c{cell:g}-r{min_rate:g}-w{window:g}.csv"
             command = [str(args.replay), str(root / case["glm_dir"]), "--cell", str(cell),
                        "--min-rate", str(min_rate), "--window", str(window),
@@ -55,8 +56,10 @@ def main() -> int:
             if not (args.reuse_events and event_path.exists()):
                 with event_path.open("w", encoding="utf-8", newline="") as stream:
                     subprocess.run(command, stdout=stream, check=True, env=environment)
-            warnings = load_warnings(root / case["warnings"], set(case.get("phenomena", ["TO", "SV"])))
-            jumps = load_jumps(event_path)
+            warnings_path = root / case["warnings"] if case.get("warnings") else None
+            warnings = (load_warnings(warnings_path, set(case.get("phenomena", ["TO", "SV"])))
+                        if warnings_path else [])
+            jumps = load_jumps(event_path, allow_empty=null_case)
             if case.get("coverage_windows"):
                 windows = [(parse_time(start), parse_time(end))
                            for start, end in case["coverage_windows"]]
@@ -66,9 +69,11 @@ def main() -> int:
                          if any(start <= jump.time < end for start, end in windows)]
             metrics = verify(jumps, warnings,
                              case.get("lead_min", 0), case.get("lead_max", 120),
-                             case.get("radius_km", 35), case.get("domain_margin_deg", 1.0))
+                             case.get("radius_km", 35), case.get("domain_margin_deg", 1.0),
+                             null_case=null_case)
             payload = metrics.__dict__.copy()
             payload["id"] = case["id"]
+            payload["null_case"] = null_case
             case_results.append(payload)
             for key in aggregate:
                 aggregate[key] += getattr(metrics, key)
