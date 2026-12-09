@@ -64,6 +64,11 @@ void main()
         int maxSteps = int(gUp.w);
         vec3 span = hi - lo;
         vec3 h = gTexel.xyz;
+        // Half a voxel in normalized coordinates. The gradient taps must move
+        // by a fraction of the box, not by h metres in a 0-1 uvw, and the
+        // difference is divided by the full voxel span to give a per-metre
+        // gradient whose components are comparable across anisotropic voxels.
+        vec3 d = 0.5 * h / span;
         float t = tEnter;
         for (int s = 0; s < maxSteps; ++s) {
             if (t >= tExit || alpha >= 0.98) break;
@@ -83,12 +88,12 @@ void main()
                     // Gradient of the unnormalised field (value * present),
                     // the same fold brickSurfaceNormal() uses so a hole edge
                     // has its own falloff.
-                    float gx = filteredValue(uvw + vec3(h.x, 0.0, 0.0)) -
-                               filteredValue(uvw - vec3(h.x, 0.0, 0.0));
-                    float gy = filteredValue(uvw + vec3(0.0, h.y, 0.0)) -
-                               filteredValue(uvw - vec3(0.0, h.y, 0.0));
-                    float gz = filteredValue(uvw + vec3(0.0, 0.0, h.z)) -
-                               filteredValue(uvw - vec3(0.0, 0.0, h.z));
+                    float gx = (filteredValue(uvw + vec3(d.x, 0.0, 0.0)) -
+                                filteredValue(uvw - vec3(d.x, 0.0, 0.0))) / h.x;
+                    float gy = (filteredValue(uvw + vec3(0.0, d.y, 0.0)) -
+                                filteredValue(uvw - vec3(0.0, d.y, 0.0))) / h.y;
+                    float gz = (filteredValue(uvw + vec3(0.0, 0.0, d.z)) -
+                                filteredValue(uvw - vec3(0.0, 0.0, d.z))) / h.z;
                     vec3 normal = vec3(-gx, -gy, -gz);
                     float len = length(normal);
                     float shade = gBoxHi.w;

@@ -139,6 +139,9 @@ float4 psMain(float4 pos : SV_Position) : SV_Target
         const int maxSteps = (int)gUp.w;
         const float3 span = hi - lo;
         const float3 h = gTexel.xyz;
+        // Half a voxel in normalized coordinates; the difference is divided by
+        // the full voxel span to give a per-metre gradient (see the GLSL copy).
+        const float3 d = 0.5 * h / span;
         float t = tEnter;
         [loop]
         for (int s = 0; s < maxSteps; ++s) {
@@ -159,12 +162,12 @@ float4 psMain(float4 pos : SV_Position) : SV_Target
                     // Gradient of the unnormalised field (value * present),
                     // the same fold brickSurfaceNormal() uses so a hole edge
                     // has its own falloff.
-                    float gx = filteredValue(uvw + float3(h.x, 0.0, 0.0)) -
-                               filteredValue(uvw - float3(h.x, 0.0, 0.0));
-                    float gy = filteredValue(uvw + float3(0.0, h.y, 0.0)) -
-                               filteredValue(uvw - float3(0.0, h.y, 0.0));
-                    float gz = filteredValue(uvw + float3(0.0, 0.0, h.z)) -
-                               filteredValue(uvw - float3(0.0, 0.0, h.z));
+                    float gx = (filteredValue(uvw + float3(d.x, 0.0, 0.0)) -
+                                filteredValue(uvw - float3(d.x, 0.0, 0.0))) / h.x;
+                    float gy = (filteredValue(uvw + float3(0.0, d.y, 0.0)) -
+                                filteredValue(uvw - float3(0.0, d.y, 0.0))) / h.y;
+                    float gz = (filteredValue(uvw + float3(0.0, 0.0, d.z)) -
+                                filteredValue(uvw - float3(0.0, 0.0, d.z))) / h.z;
                     float3 normal = float3(-gx, -gy, -gz);
                     float len = length(normal);
                     float shade = gBoxHi.w;
