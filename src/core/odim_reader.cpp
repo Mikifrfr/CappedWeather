@@ -157,6 +157,13 @@ bool readAttrString(const hid_t object, const char* name, std::string* out) {
     attr.id = H5Aopen(object, name, H5P_DEFAULT);
     attr.close = H5Aclose;
     if (!attr.valid()) return false;
+    // Scalar only: a fixed-length string array would write element_size*count
+    // bytes into the string buffer, and a variable-length array would write
+    // multiple char* pointers into one. Both overrun the heap/stack.
+    H5Handle attrSpace;
+    attrSpace.id = H5Aget_space(attr.id);
+    attrSpace.close = H5Sclose;
+    if (!attrSpace.valid() || H5Sget_simple_extent_ndims(attrSpace.id) != 0) return false;
     const hid_t type = H5Aget_type(attr.id);
     H5Handle typeHandle;
     typeHandle.id = type;
