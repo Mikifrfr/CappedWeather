@@ -62,9 +62,8 @@ def main() -> int:
                            for start, end in case["coverage_windows"]]
                 warnings = [warning for warning in warnings
                             if any(start <= warning.issue < end for start, end in windows)]
-                earliest = min(start for start, _ in windows)
-                latest = max(end for _, end in windows)
-                jumps = [jump for jump in jumps if earliest <= jump.time < latest]
+                jumps = [jump for jump in jumps
+                         if any(start <= jump.time < end for start, end in windows)]
             metrics = verify(jumps, warnings,
                              case.get("lead_min", 0), case.get("lead_max", 120),
                              case.get("radius_km", 35), case.get("domain_margin_deg", 1.0))
