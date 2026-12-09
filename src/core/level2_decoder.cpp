@@ -281,13 +281,19 @@ DecodedChunk decodeMessage31Chunk(const std::span<const std::byte> bytes, std::s
             const auto firstGate = static_cast<std::int16_t>(*firstGateRaw);
             const auto dataOffset = blockOffset + kDataHeaderSize;
             const auto bytesPerGate = static_cast<std::size_t>(wordBits / 8);
-            // Trust the block's own declared size, not just the radial end: a
-            // short block whose payload spills into the next block's header
-            // would otherwise be read as gates.
-            if (!blockSize.has_value() ||
-                *blockSize < kDataHeaderSize + static_cast<std::size_t>(*gates) * bytesPerGate ||
-                *blockSize > radialEnd - blockOffset || dataOffset > radialEnd ||
-                radialEnd - dataOffset < *gates * bytesPerGate) {
+            // Trust a declared block size, not just the radial end: a short
+            // block whose payload spills into the next block's header would
+            // otherwise be read as gates. Archive radials leave this word zero
+            // on moment blocks (the field is populated for constant blocks), so
+            // zero means "undeclared" and the radialEnd bound below still holds.
+            if (blockSize.has_value() && *blockSize != 0 &&
+                (*blockSize < kDataHeaderSize +
+                                   static_cast<std::size_t>(*gates) * bytesPerGate ||
+                 *blockSize > radialEnd - blockOffset)) {
+                ++result.rejectedBlocks;
+                continue;
+            }
+            if (dataOffset > radialEnd || radialEnd - dataOffset < *gates * bytesPerGate) {
                 ++result.rejectedBlocks;
                 continue;
             }
