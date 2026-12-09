@@ -306,12 +306,22 @@ DecodedChunk decodeMessage31Chunk(const std::span<const std::byte> bytes, std::s
             ray.gateSpacingByProduct.at(productIndex(*kind)) = *spacing;
             ray.scaleByProduct.at(productIndex(*kind)) = scale;
             ray.offsetByProduct.at(productIndex(*kind)) = offset;
-            field.resize(*gates);
+            // Reserve+push_back: value-initializing then overwriting every gate
+            // wrote 5-18 MB of dead stores per chunk. A duplicate block for the
+            // same moment replaces the earlier one, matching the old resize.
+            field.clear();
+            field.reserve(*gates);
             for (std::size_t gate = 0; gate < *gates; ++gate) {
                 if (wordBits == 8) {
-                    field[gate] = std::to_integer<std::uint8_t>(bytes[dataOffset + gate]);
+                    field.push_back(std::to_integer<std::uint8_t>(bytes[dataOffset + gate]));
                 } else {
-                    field[gate] = *readBigEndian16(bytes, dataOffset + gate * 2);
+                    // Inline big-endian read: the per-gate out-of-line helper
+                    // call dominated the 16-bit path.
+                    const auto high =
+                        std::to_integer<std::uint16_t>(bytes[dataOffset + gate * 2]);
+                    const auto low =
+                        std::to_integer<std::uint16_t>(bytes[dataOffset + gate * 2 + 1]);
+                    field.push_back(static_cast<std::uint16_t>((high << 8U) | low));
                 }
             }
             hasField = true;
