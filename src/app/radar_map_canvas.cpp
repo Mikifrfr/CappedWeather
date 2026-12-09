@@ -666,6 +666,28 @@ bool sameOwner(const std::weak_ptr<const DecodedChunk>& cached,
     return !less(cached, chunk) && !less(chunk, cached);
 }
 
+// Per-panel render generation. The volume worker must never dereference the
+// QObject (a QPointer is not thread-safe and its target can be deleted between
+// the null check and the dereference), so the request id lives in a shared
+// atomic keyed by the panel. Destruction bumps the token before erasing it:
+// every in-flight worker sees a stale id and stops. GUI-thread callbacks still
+// use the QPointer for delivery.
+std::mutex volumeRequestMutex;
+QHash<const RadarMapCanvas*, std::shared_ptr<std::atomic<int>>> volumeRequestTokens;
+
+std::shared_ptr<std::atomic<int>> volumeRequestToken(const RadarMapCanvas* canvas) {
+    const std::scoped_lock lock(volumeRequestMutex);
+    auto& token = volumeRequestTokens[canvas];
+    if (!token) token = std::make_shared<std::atomic<int>>(0);
+    return token;
+}
+
+void releaseVolumeRequestToken(const RadarMapCanvas* canvas) {
+    const std::scoped_lock lock(volumeRequestMutex);
+    const auto token = volumeRequestTokens.take(canvas);
+    if (token) token->fetch_add(1, std::memory_order_relaxed);
+}
+
 std::shared_ptr<const ProcessedVelocity> sharedProcessedVelocity(
     const std::shared_ptr<const DecodedChunk>& chunk, const VelocityProcessingOptions& options) {
     const auto parameters = velocityCacheParameters(options);
@@ -796,7 +818,11 @@ RadarMapCanvas::RadarMapCanvas(QWidget* parent)
     });
 }
 
-RadarMapCanvas::~RadarMapCanvas() = default;
+RadarMapCanvas::~RadarMapCanvas() {
+    // Stops every queued/running volume render before this panel's members go
+    // away; workers hold only the shared token, never a QObject pointer.
+    releaseVolumeRequestToken(this);
+}
 
 void RadarMapCanvas::setSites(std::vector<RadarSite> sites) {
     sites_ = std::move(sites);
@@ -5768,7 +5794,11 @@ void RadarMapCanvas::rebuildVolumeRender() {
 
 void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
     if (!volume3d_ || width() <= 0 || height() <= 0) return;
-    const auto requestId = volumeRequestId_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto requestToken = volumeRequestToken(this);
+    const auto requestId = requestToken->fetch_add(1, std::memory_order_relaxed) + 1;
+    // Keep the member mirror for GUI-thread readers; the worker compares the
+    // shared token, never the QObject.
+    volumeRequestId_.store(requestId, std::memory_order_relaxed);
     const auto chunk = chunk_;
     const auto product = product_;
     const auto palette = palette_;
@@ -5796,16 +5826,16 @@ void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
                          !volumeGpuDisabledByEnv());
     const QPointer<RadarMapCanvas> guard(this);
     QThreadPool::globalInstance()->start(
-        [guard, requestId, chunk, product, palette, customPalette, opacity, brick, brickChunk,
-         brickProduct, box, cachedBox, logicalSize, orbitAzimuth, orbitElevation, orbitDistance,
-         orbitTarget, divisor, useGpu] {
-            auto stale = [&] {
-                return !guard || requestId != guard->volumeRequestId_.load(std::memory_order_relaxed);
+        [guard, requestId, requestToken, chunk, product, palette, customPalette, opacity, brick,
+         brickChunk, brickProduct, box, cachedBox, logicalSize, orbitAzimuth, orbitElevation,
+         orbitDistance, orbitTarget, divisor, useGpu] {
+            const auto stale = [&] {
+                return requestId != requestToken->load(std::memory_order_relaxed);
             };
             const auto publishEmpty = [&] {
                 if (stale()) return;
-                QMetaObject::invokeMethod(guard, [guard, requestId, chunk, product] {
-                    if (!guard || requestId != guard->volumeRequestId_.load(std::memory_order_relaxed))
+                QMetaObject::invokeMethod(guard, [guard, requestId, requestToken, chunk, product] {
+                    if (!guard || requestId != requestToken->load(std::memory_order_relaxed))
                         return;
                     guard->brick_.reset();
                     guard->brickChunk_ = chunk;
@@ -5857,11 +5887,11 @@ void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
                                      const double buildMs, const bool gpu,
                                      const QString& gpuBackend) {
                 if (stale()) return;
-                QMetaObject::invokeMethod(guard, [guard, requestId, brickNow,
+                QMetaObject::invokeMethod(guard, [guard, requestId, requestToken, brickNow,
                                                  rendered = std::move(rendered), renderMs, buildMs,
                                                  logicalSize, orbitAzimuth, orbitElevation,
                                                  orbitDistance, orbitTarget, gpu, gpuBackend] {
-                    if (!guard || requestId != guard->volumeRequestId_.load(std::memory_order_relaxed))
+                    if (!guard || requestId != requestToken->load(std::memory_order_relaxed))
                         return;
                     guard->brick_ = brickNow;
                     guard->brickChunk_ = guard->chunk_;
