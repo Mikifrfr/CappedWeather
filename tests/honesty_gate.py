@@ -450,8 +450,10 @@ def diff_added_lines(root: Path, base: str) -> tuple[list[tuple[str, int, str]],
 
 
 def gate_claims(root: Path, base: str | None) -> tuple[list[Finding], list[Finding], str]:
-    if not base:
+    if base is None:
         return [], [], "skipped (no --base ref; pass a git ref to check a diff)"
+    if not base.strip():
+        raise ValueError("empty diff base")
     added, docs_touched = diff_added_lines(root, base)
     findings: list[Finding] = []
     reviews: list[Finding] = []
