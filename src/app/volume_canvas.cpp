@@ -479,7 +479,14 @@ public:
         if (!rhi_ || !cb || !brick_ || pixelSize_.isEmpty()) return false;
         if (!renderPass_) return false;
 
-        QRhiResourceUpdateBatch* updates = rhi_->nextResourceUpdateBatch();
+        // Own the batch until it is handed to the command buffer: every error
+        // return below must free it, and a batch that never reaches
+        // resourceUpdate() would also silently drop the uploads it carries.
+        std::unique_ptr<QRhiResourceUpdateBatch> updates(rhi_->nextResourceUpdateBatch());
+        if (!updates) {
+            *error = QStringLiteral("resource update batch creation failed");
+            return false;
+        }
         if (volumeDirty_) {
             int sliceBytes = 0;
             volumeBytes_ = buildVolumeBytes(*brick_, &sliceBytes);
@@ -517,7 +524,11 @@ public:
                                  .arg(grid.width())
                                  .arg(grid.height())
                                  .arg(nz);
-                    volume_ = nullptr;
+                    if (volume_) {
+                        volume_->destroy();
+                        delete volume_;
+                        volume_ = nullptr;
+                    }
                     return false;
                 }
                 volumeGrid_ = grid;
@@ -538,9 +549,16 @@ public:
                 volumeSampler_ = rhi_->newSampler(QRhiSampler::Linear, QRhiSampler::Linear,
                                                   QRhiSampler::None, QRhiSampler::ClampToEdge,
                                                   QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge);
-                volumeSampler_->create();
+                if (!volumeSampler_ || !volumeSampler_->create()) {
+                    *error = QStringLiteral("volume sampler creation failed");
+                    if (volumeSampler_) {
+                        volumeSampler_->destroy();
+                        delete volumeSampler_;
+                        volumeSampler_ = nullptr;
+                    }
+                    return false;
+                }
             }
-            volumeDirty_ = false;
         }
         if (lutDirty_ || !lut_) {
             lutBytes_ = buildLut(stops_);
@@ -548,8 +566,13 @@ public:
                 // A 1D LUT in a single-row 2D texture: QRhi's D3D11 backend
                 // refuses QRhiTexture::OneDimensional here.
                 lut_ = rhi_->newTexture(QRhiTexture::RGBA8, QSize(256, 1));
-                if (!lut_->create()) {
+                if (!lut_ || !lut_->create()) {
                     *error = QStringLiteral("palette LUT texture creation failed");
+                    if (lut_) {
+                        lut_->destroy();
+                        delete lut_;
+                        lut_ = nullptr;
+                    }
                     return false;
                 }
             }
@@ -560,14 +583,26 @@ public:
                 lutSampler_ = rhi_->newSampler(QRhiSampler::Linear, QRhiSampler::Linear,
                                                QRhiSampler::None, QRhiSampler::ClampToEdge,
                                                QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge);
-                lutSampler_->create();
+                if (!lutSampler_ || !lutSampler_->create()) {
+                    *error = QStringLiteral("palette sampler creation failed");
+                    if (lutSampler_) {
+                        lutSampler_->destroy();
+                        delete lutSampler_;
+                        lutSampler_ = nullptr;
+                    }
+                    return false;
+                }
             }
-            lutDirty_ = false;
         }
         if (!ubuf_) {
             ubuf_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(params_));
-            if (!ubuf_->create()) {
+            if (!ubuf_ || !ubuf_->create()) {
                 *error = QStringLiteral("uniform buffer creation failed");
+                if (ubuf_) {
+                    ubuf_->destroy();
+                    delete ubuf_;
+                    ubuf_ = nullptr;
+                }
                 return false;
             }
         }
@@ -576,6 +611,10 @@ public:
 
         if (!srb_) {
             srb_ = rhi_->newShaderResourceBindings();
+            if (!srb_) {
+                *error = QStringLiteral("shader resource bindings allocation failed");
+                return false;
+            }
             srb_->setBindings({
                 QRhiShaderResourceBinding::uniformBuffer(
                     0, QRhiShaderResourceBinding::FragmentStage, ubuf_),
@@ -586,6 +625,9 @@ public:
             });
             if (!srb_->create()) {
                 *error = QStringLiteral("shader resource bindings failed");
+                srb_->destroy();
+                delete srb_;
+                srb_ = nullptr;
                 return false;
             }
         }
@@ -604,6 +646,7 @@ public:
             const bool created = pipeline_->create();
             const QString captured = endCapture();
             if (!created) {
+                pipeline_->destroy();
                 delete pipeline_;
                 pipeline_ = nullptr;
                 *error = captured.isEmpty() ? QStringLiteral("shader pipeline creation failed")
@@ -612,7 +655,12 @@ public:
             }
         }
 
-        cb->resourceUpdate(updates);
+        cb->resourceUpdate(updates.release());
+        // The uploads only become real once the batch reaches the command
+        // buffer. Clearing the flags earlier lost them forever if a later
+        // resource creation failed.
+        volumeDirty_ = false;
+        lutDirty_ = false;
         cb->setGraphicsPipeline(pipeline_);
         cb->setShaderResources(srb_);
         cb->setViewport(QRhiViewport(0.0F, 0.0F, static_cast<float>(pixelSize_.width()),
