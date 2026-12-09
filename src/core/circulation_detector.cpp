@@ -31,14 +31,16 @@ double angularSepDeg(double a, double b) {
     return std::abs(d);
 }
 
-// Collocated reflectivity at a velocity-gate slant range. Fails closed
-// (nullopt) when the ray carries no reflectivity moment or the gate is
+// Collocated reflectivity at a velocity-gate slant range. Both rays must
+// carry a valid reflectivity gate: the lower of the two is used so one
+// echo-free radial at a reflectivity gradient can never qualify a couplet.
+// Fails closed (nullopt) when either ray has no REF moment or the gate is
 // missing/folded, so couplets in echo-free air can never qualify.
 std::optional<double> reflectivityAt(const DecodedRay& rayA, const DecodedRay& rayB,
                                      const double slantMeters) {
     const auto index = static_cast<std::size_t>(ProductKind::Reflectivity);
-    double best = -std::numeric_limits<double>::infinity();
-    bool found = false;
+    double lowest = std::numeric_limits<double>::infinity();
+    int found = 0;
     for (const auto* ray : {&rayA, &rayB}) {
         const auto& gates = ray->fields[index];
         if (gates.empty()) continue;
@@ -48,12 +50,12 @@ std::optional<double> reflectivityAt(const DecodedRay& rayA, const DecodedRay& r
         const auto value =
             nativeValue(gates[*gate], ray->scaleByProduct[index], ray->offsetByProduct[index]);
         if (value) {
-            found = true;
-            best = std::max(best, *value);
+            ++found;
+            lowest = std::min(lowest, *value);
         }
     }
-    if (!found) return std::nullopt;
-    return best;
+    if (found < 2) return std::nullopt;
+    return lowest;
 }
 
 }  // namespace
