@@ -6153,8 +6153,10 @@ void RadarMapCanvas::rebuildVolumeRender(const bool fast) {
                 // One line, once: the panel is marching on the CPU because the
                 // device would not run, not because nobody asked. Then fall
                 // through, because this request still owes the panel a frame.
-                QMetaObject::invokeMethod(guard, [guard, message = frame.error] {
-                    if (!guard) return;
+                QMetaObject::invokeMethod(guard, [guard, requestId, requestToken,
+                                                   message = frame.error] {
+                    if (!guard || requestId != requestToken->load(std::memory_order_relaxed))
+                        return;
                     if (guard->volumeGpuFailed_ && guard->volumeGpuError_ == message) return;
                     guard->volumeGpuFailed_ = true;
                     guard->volumeGpuError_ = message;
