@@ -305,6 +305,22 @@ double wrapAzimuth(double degrees) {
     return wrapped;
 }
 
+// True when two sweeps describe the same ray grid (same count and per-ray
+// centres). A matching grid maps ray-by-ray, avoiding the O(rays^2) search.
+bool sameRayGrid(const OdimSweep& a, const OdimSweep& b) {
+    if (a.rayCount == 0 || a.rayCount != b.rayCount) return false;
+    const bool aHasAzimuths = a.rayAzimuthDegrees.size() == a.rayCount;
+    const bool bHasAzimuths = b.rayAzimuthDegrees.size() == b.rayCount;
+    if (aHasAzimuths != bHasAzimuths) return false;
+    if (!aHasAzimuths) return true; // both uniform from north
+    for (std::size_t ray = 0; ray < a.rayCount; ++ray) {
+        double distance = std::fabs(a.rayAzimuthDegrees[ray] - b.rayAzimuthDegrees[ray]);
+        if (distance > 180.0) distance = 360.0 - distance;
+        if (distance > 0.01) return false;
+    }
+    return true;
+}
+
 // Nearest source ray to an azimuth, by circular distance. Within one ODIM
 // dataset every moment shares where/nrays and the how/startazA arrays, so
 // the caller normally matches by index; this is the fallback for writers
@@ -711,8 +727,9 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                 // Velocity rides its own scan table; match each geometry ray
                 // to the nearest velocity ray by circular distance on the
                 // velocity sweep's own azimuths, then resample gates by
-                // slant range.
-                const auto velocityRay = nearestRayForAzimuth(sweep, azimuth);
+                // slant range. Identical grids skip the search entirely.
+                const std::size_t velocityRay =
+                    sameRayGrid(sweep, *geometry) ? ray : nearestRayForAzimuth(sweep, azimuth);
                 auto& field = decoded.fields[velocityIndex];
                 field.reserve(decoded.gateCount);
                 for (std::size_t gate = 0; gate < decoded.gateCount; ++gate) {
@@ -748,7 +765,7 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                 const auto& sweep = elevation.dualPol[productIndex];
                 auto& field = decoded.fields[productIndex];
                 field.reserve(decoded.gateCount);
-                if (sweep.rayCount == geometry->rayCount) {
+                if (sameRayGrid(sweep, *geometry)) {
                     const auto gates =
                         std::min(sweep.gateCount, static_cast<std::size_t>(decoded.gateCount));
                     for (std::size_t gate = 0; gate < decoded.gateCount; ++gate) {
