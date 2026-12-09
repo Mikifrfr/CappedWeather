@@ -33,13 +33,33 @@ std::vector<TdsDetection> detectDebrisSignatures(
     const auto refIndex = static_cast<std::size_t>(ProductKind::Reflectivity);
     const auto zdrIndex = static_cast<std::size_t>(ProductKind::DifferentialReflectivity);
 
-    // Lowest tilt carrying CC: debris detection is a low-level game.
+    // Lowest tilt carrying usable CC: debris detection is a low-level game.
+    // A non-empty field can still be all NODATA/folded, so pick the first
+    // tilt that actually carries at least one valid measurement.
     std::map<std::uint8_t, std::vector<std::size_t>> ccTilts;
     for (std::size_t i = 0; i < chunk.rays.size(); ++i) {
         if (chunk.rays[i].has(ProductKind::CorrelationCoefficient)) ccTilts[chunk.rays[i].elevationNumber].push_back(i);
     }
-    if (ccTilts.empty()) return {};
-    const auto& ccRays = ccTilts.begin()->second;
+    const std::vector<std::size_t>* ccRays = nullptr;
+    for (const auto& entry : ccTilts) {
+        const auto& rays = entry.second;
+        bool hasValidGate = false;
+        for (const auto rayIndex : rays) {
+            const auto& field = chunk.rays[rayIndex].fields.at(ccIndex);
+            for (const auto encoded : field) {
+                if (momentGateState(chunk.momentEncoding, encoded) == MomentGateState::Valid) {
+                    hasValidGate = true;
+                    break;
+                }
+            }
+            if (hasValidGate) break;
+        }
+        if (hasValidGate) {
+            ccRays = &rays;
+            break;
+        }
+    }
+    if (ccRays == nullptr) return {};
 
     std::vector<TdsDetection> out;
     for (const auto& parent : parents) {
@@ -72,7 +92,7 @@ std::vector<TdsDetection> detectDebrisSignatures(
         std::vector<double> outerCc;
         outerCc.reserve(64);
 
-        for (const auto rayIdx : ccRays) {
+        for (const auto rayIdx : *ccRays) {
             const auto& ray = chunk.rays[rayIdx];
             if (angularSepDeg(ray.azimuthDegrees, rb.bearingDegrees) > azTolDeg) continue;
             const auto ccSpacing = ray.gateSpacingByProduct.at(ccIndex);
