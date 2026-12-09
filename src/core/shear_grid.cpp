@@ -79,7 +79,9 @@ std::vector<ShearCell> computeShearGrid(
             const auto firstGate = ray.firstGateByProduct[velocityIndex];
             const auto& vel = dealiasedVelocity[rayIdx];
             if (vel.empty()) continue;
-            const bool hasRefl = ray.has(ProductKind::Reflectivity);
+            // The convective-core guard is mandatory: a velocity-only ray has
+            // no reflectivity to prove echo and must not emit clear-air shear.
+            if (!ray.has(ProductKind::Reflectivity)) continue;
             for (std::size_t gate = 0; gate < vel.size(); ++gate) {
                 const double slant =
                     static_cast<double>(firstGate) + static_cast<double>(gate) * spacing;
@@ -89,7 +91,7 @@ std::vector<ShearCell> computeShearGrid(
                 // Convective-core guard on the same ray (split-cut Doppler
                 // tilts carry both moments; surveillance #1 is never a
                 // velocity tilt so it never reaches here).
-                if (hasRefl) {
+                {
                     const auto gateOpt = gateIndexForSlantRange(
                         slant, ray.firstGateByProduct[reflIndex],
                         ray.gateSpacingByProduct[reflIndex],
