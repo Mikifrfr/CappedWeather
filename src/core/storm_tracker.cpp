@@ -113,12 +113,34 @@ void StormTracker::predictPosition(const StormTrack& track, const double epochSe
 }
 
 const std::vector<StormTrack>& StormTracker::update(
-    const std::vector<RadarStormFeature>& features, const double epochSeconds) {
-    if (!(epochSeconds > 0.0)) return tracks_;
+    const std::vector<RadarStormFeature>& inputFeatures, const double epochSeconds) {
+    if (!std::isfinite(epochSeconds) || !(epochSeconds > 0.0)) return tracks_;
     // Scrub guard: never fold an older (or equal) volume back in.
     if (haveTime_ && epochSeconds <= lastEpochSeconds_) return tracks_;
     haveTime_ = true;
     lastEpochSeconds_ = epochSeconds;
+
+    // Non-finite features cannot be matched or predicted; drop them before
+    // they poison distances, velocities, or sort comparators.
+    std::vector<RadarStormFeature> features;
+    features.reserve(inputFeatures.size());
+    for (const auto& feature : inputFeatures) {
+        if (!std::isfinite(feature.latitudeDeg) || !std::isfinite(feature.longitudeDeg) ||
+            !std::isfinite(feature.maximumReflectivityDbz) ||
+            !std::isfinite(feature.azimuthalShearPerSecond))
+            continue;
+        features.push_back(feature);
+    }
+    // The tracker can keep at most maxTracks_ tracks, so cap the association
+    // problem to the strongest features before allocating the (T+F)^2 matrix.
+    // Without this an uncapped extractor turns into an O(n^3) GUI-thread stall.
+    if (static_cast<int>(features.size()) > maxTracks_) {
+        std::sort(features.begin(), features.end(),
+                  [](const RadarStormFeature& a, const RadarStormFeature& b) {
+                      return a.maximumReflectivityDbz > b.maximumReflectivityDbz;
+                  });
+        features.resize(static_cast<std::size_t>(maxTracks_));
+    }
 
     const int trackCount = static_cast<int>(tracks_.size());
     const int featureCount = static_cast<int>(features.size());
