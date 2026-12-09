@@ -100,10 +100,8 @@ class AllowNote:
 
 
 def read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    """Read a scanned file; an unreadable file is a gate failure, not empty text."""
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def iter_files(root: Path, suffixes: set[str], subdirs: tuple[str, ...] = ()) -> list[Path]:
@@ -186,7 +184,18 @@ def gate_frames(root: Path) -> tuple[list[Finding], list[AllowNote]]:
         where = rel(root, path)
         if where in FRAME_SKIP_FILES:
             continue
-        lines = read_text(path).splitlines()
+        try:
+            lines = read_text(path).splitlines()
+        except OSError as exc:
+            findings.append(
+                Finding(
+                    gate="frames",
+                    path=where,
+                    line=0,
+                    message=f"cannot read scanned file: {exc}",
+                )
+            )
+            continue
         for index, line in enumerate(lines):
             if not FRAME_INJECTION_RE.search(line):
                 continue
@@ -306,10 +315,21 @@ def gate_exitcode(root: Path) -> tuple[list[Finding], int]:
     scanned = 0
     paths = iter_files(root, PIPE_SUFFIXES)
     for path in paths:
-        text = read_text(path)
         scanned += 1
-        lines = text.splitlines()
         where = rel(root, path)
+        try:
+            text = read_text(path)
+        except OSError as exc:
+            findings.append(
+                Finding(
+                    gate="exitcode",
+                    path=where,
+                    line=0,
+                    message=f"cannot read scanned file: {exc}",
+                )
+            )
+            continue
+        lines = text.splitlines()
         is_workflow = "/.github/workflows/" in f"/{where}"
         blocks = _workflow_run_blocks(lines) if is_workflow else [(1, len(lines))]
 
@@ -426,10 +446,7 @@ def diff_added_lines(root: Path, base: str) -> tuple[list[tuple[str, int, str]],
 def gate_claims(root: Path, base: str | None) -> tuple[list[Finding], list[Finding], str]:
     if not base:
         return [], [], "skipped (no --base ref; pass a git ref to check a diff)"
-    try:
-        added, docs_touched = diff_added_lines(root, base)
-    except ValueError as exc:
-        return [], [], f"skipped ({exc})"
+    added, docs_touched = diff_added_lines(root, base)
     findings: list[Finding] = []
     reviews: list[Finding] = []
     checked = 0
@@ -829,7 +846,11 @@ def main(argv: list[str]) -> int:
     if unknown:
         print(f"unknown gate id(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
-    results = run_gates(root, args.base, gates)
+    try:
+        results = run_gates(root, args.base, gates)
+    except (OSError, ValueError) as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     print_report(root, results, args.verbose, args.strict_claims)
     failed = [r.gate for r in results if r.findings and (r.gate != "claims" or args.strict_claims)]
     if failed:
