@@ -324,8 +324,11 @@ bool sameRayGrid(const OdimSweep& a, const OdimSweep& b) {
 // Nearest source ray to an azimuth, by circular distance. Within one ODIM
 // dataset every moment shares where/nrays and the how/startazA arrays, so
 // the caller normally matches by index; this is the fallback for writers
-// that put moments on different ray grids.
-std::size_t nearestRayForAzimuth(const OdimSweep& sweep, const double azimuth) {
+// that put moments on different ray grids. Returns nullopt when the nearest
+// ray is more than ~1.5 beamwidths away: a sector-limited sweep must leave
+// the missing sector missing instead of smearing its edge ray across it.
+std::optional<std::size_t> nearestRayForAzimuth(const OdimSweep& sweep, const double azimuth) {
+    if (sweep.rayCount == 0) return std::nullopt;
     const double resolution = 360.0 / static_cast<double>(sweep.rayCount);
     std::size_t best = 0;
     double bestDistance = 360.0;
@@ -340,6 +343,7 @@ std::size_t nearestRayForAzimuth(const OdimSweep& sweep, const double azimuth) {
             best = candidate;
         }
     }
+    if (bestDistance > resolution * 1.5) return std::nullopt;
     return best;
 }
 
@@ -728,11 +732,16 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                 // to the nearest velocity ray by circular distance on the
                 // velocity sweep's own azimuths, then resample gates by
                 // slant range. Identical grids skip the search entirely.
-                const std::size_t velocityRay =
-                    sameRayGrid(sweep, *geometry) ? ray : nearestRayForAzimuth(sweep, azimuth);
+                const std::optional<std::size_t> velocityRay =
+                    sameRayGrid(sweep, *geometry) ? std::optional<std::size_t>(ray)
+                                                  : nearestRayForAzimuth(sweep, azimuth);
                 auto& field = decoded.fields[velocityIndex];
                 field.reserve(decoded.gateCount);
                 for (std::size_t gate = 0; gate < decoded.gateCount; ++gate) {
+                    if (!velocityRay.has_value()) {
+                        field.push_back(kEncodedMissing);
+                        continue;
+                    }
                     const double slant =
                         static_cast<double>(firstGateMeters) + static_cast<double>(gate * spacingMeters);
                     const double sweepFirst = sweep.rangeStartKm * 1000.0;
@@ -745,7 +754,7 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                         continue;
                     }
                     const std::size_t flat =
-                        velocityRay * sweep.gateCount + static_cast<std::size_t>(source);
+                        *velocityRay * sweep.gateCount + static_cast<std::size_t>(source);
                     field.push_back(encodedSweepGate(sweep, flat, kVelocityScale, kVelocityOffset));
                 }
                 decoded.firstGateByProduct[velocityIndex] = firstGateMeters;
@@ -779,6 +788,10 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                 } else {
                     const auto sourceRay = nearestRayForAzimuth(sweep, azimuth);
                     for (std::size_t gate = 0; gate < decoded.gateCount; ++gate) {
+                        if (!sourceRay.has_value()) {
+                            field.push_back(kEncodedMissing);
+                            continue;
+                        }
                         const double slant = static_cast<double>(firstGateMeters) +
                                              static_cast<double>(gate * spacingMeters);
                         const double sweepFirst = sweep.rangeStartKm * 1000.0;
@@ -790,7 +803,7 @@ std::optional<DecodedChunk> readOdimPvol(const std::span<const std::byte> bytes,
                             field.push_back(kEncodedMissing);
                             continue;
                         }
-                        const std::size_t flat = sourceRay * sweep.gateCount +
+                        const std::size_t flat = *sourceRay * sweep.gateCount +
                                                  static_cast<std::size_t>(source);
                         field.push_back(encodedSweepGate(sweep, flat, moment.scale, moment.offset));
                     }
