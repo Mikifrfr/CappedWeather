@@ -548,7 +548,9 @@ std::uint16_t packGate(const double value, const bool belowThreshold, const floa
     if (belowThreshold) return kEncodedBelowThreshold;
     if (!std::isfinite(value)) return kEncodedMissing;
     const double encoded = std::round(value * scale + offset);
-    if (encoded < static_cast<double>(kEncodedFirstValid)) return kEncodedBelowThreshold;
+    // A finite value below the packing span is saturated, not relabelled as
+    // undetect: the strongest inbound velocity gate must not disappear.
+    if (encoded < static_cast<double>(kEncodedFirstValid)) return kEncodedFirstValid;
     if (encoded > static_cast<double>(kEncodedMax)) return kEncodedMax;
     return static_cast<std::uint16_t>(encoded);
 }
