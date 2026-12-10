@@ -24,7 +24,11 @@ EnuPoint gateEnu(const double azimuthDegrees, const double slantMeters,
 namespace {
 
 int voxelAxis(const double coord, const double halfExtent, const int count) {
-    const double normalized = (coord + halfExtent) / (2.0 * halfExtent);
+    // Normalize by dividing before adding the offset: `coord + halfExtent`
+    // overflows to infinity for a hostile half extent, and inf/inf is NaN,
+    // which floor() to int would then make undefined. Callers bound coord to
+    // +/-halfExtent first, so (coord/halfExtent + 1)/2 is exactly [0, 1].
+    const double normalized = (coord / halfExtent + 1.0) * 0.5;
     const int index = static_cast<int>(std::floor(normalized * static_cast<double>(count)));
     return std::clamp(index, 0, count - 1);
 }
@@ -40,8 +44,10 @@ std::size_t brickFlatIndex(const VolumeBrick& brick, const int ix, const int iy,
 
 std::optional<BrickIndex> brickIndexOf(const VolumeBrick& brick, const double xMeters,
                                        const double yMeters, const double zMeters) {
-    if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0 || !(brick.topMeters > 0.0) ||
-        !(brick.halfExtentMeters > 0.0)) {
+    if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0 ||
+        !std::isfinite(brick.topMeters) || !std::isfinite(brick.halfExtentMeters) ||
+        !(brick.topMeters > 0.0) || !(brick.halfExtentMeters > 0.0) ||
+        !std::isfinite(brick.centerXMeters) || !std::isfinite(brick.centerYMeters)) {
         return std::nullopt;
     }
     if (!std::isfinite(xMeters) || !std::isfinite(yMeters) || !std::isfinite(zMeters)) {
@@ -49,6 +55,13 @@ std::optional<BrickIndex> brickIndexOf(const VolumeBrick& brick, const double xM
     }
     const double localX = xMeters - brick.centerXMeters;
     const double localY = yMeters - brick.centerYMeters;
+    // A finite query against a finite centre can still overflow to infinity,
+    // and fabs(inf) > halfExtent is true so that gate is closed; a NaN centre
+    // would instead pass fabs(NaN) > halfExtent and reach voxelAxis(). Check the
+    // derived coordinates themselves, not only their inputs.
+    if (!std::isfinite(localX) || !std::isfinite(localY)) {
+        return std::nullopt;
+    }
     if (std::fabs(localX) > brick.halfExtentMeters || std::fabs(localY) > brick.halfExtentMeters ||
         zMeters < 0.0 || zMeters > brick.topMeters) {
         return std::nullopt;
@@ -70,15 +83,26 @@ bool brickVoxelInterpolated(const VolumeBrick& brick, const std::size_t flatInde
 VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind product,
                              const VolumeBrickDims& dims, const bool incomplete) {
     VolumeBrick brick;
+    brick.product = product;
+    brick.incomplete = incomplete;
     // A degenerate box has no voxel to address: voxelAxis() would clamp to
     // count-1 == -1 (undefined) and the resulting index would wrap to SIZE_MAX.
     if (dims.nx <= 0 || dims.ny <= 0 || dims.nz <= 0 ||
         !std::isfinite(dims.halfExtentMeters) || !std::isfinite(dims.topMeters) ||
+        !std::isfinite(dims.centerXMeters) || !std::isfinite(dims.centerYMeters) ||
         dims.halfExtentMeters <= 0.0 || dims.topMeters <= 0.0) {
-        brick.product = product;
-        brick.incomplete = incomplete;
         return brick;
     }
+    // nx*ny*nz wraps size_t for a hostile caller (three int-sized axes exceed
+    // 2^64); a wrapped voxel count would size the vectors below the loop that
+    // writes them. Reject before the product, keeping the same empty brick.
+    constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
+    const std::size_t nxDim = static_cast<std::size_t>(dims.nx);
+    const std::size_t nyDim = static_cast<std::size_t>(dims.ny);
+    const std::size_t nzDim = static_cast<std::size_t>(dims.nz);
+    if (nxDim > kMaxSize / nyDim) return brick;
+    const std::size_t plane = nxDim * nyDim;
+    if (plane > kMaxSize / nzDim) return brick;
     brick.nx = dims.nx;
     brick.ny = dims.ny;
     brick.nz = dims.nz;
@@ -86,10 +110,7 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
     brick.topMeters = dims.topMeters;
     brick.centerXMeters = dims.centerXMeters;
     brick.centerYMeters = dims.centerYMeters;
-    brick.product = product;
-    brick.incomplete = incomplete;
-    const std::size_t voxels = static_cast<std::size_t>(dims.nx) * static_cast<std::size_t>(dims.ny) *
-                               static_cast<std::size_t>(dims.nz);
+    const std::size_t voxels = plane * nzDim;
     brick.value.assign(voxels, 0);
     brick.present.assign(voxels, 0);
     brick.interpolated.assign(voxels, 0);
@@ -113,20 +134,30 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
     // pair of real tilts. Key 0 = no gate, so a column never bridges to itself,
     // and beyond 254 distinct sweeps the extra tilts simply are not bridged
     // (conservative, not invented).
+    // A corrupt ray (NaN/Inf azimuth or elevation, or an absurd elevation) can
+    // never place a gate, and its unnumbered bucket key would reach
+    // std::lround(NaN/Inf) - undefined before the per-gate finite check below.
+    // Drop such rays from sweep identity and splatting entirely; a finite
+    // ray in the same chunk is still processed normally.
+    const auto raySweepable = [](const DecodedRay& ray) {
+        return std::isfinite(ray.azimuthDegrees) && std::isfinite(ray.elevationDegrees) &&
+               std::abs(ray.elevationDegrees) <= 360.0F;
+    };
     bool numberedSweeps = true;
     for (const DecodedRay& ray : chunk.rays) {
-        if (ray.has(product) && ray.elevationNumber == 0) {
+        if (ray.has(product) && raySweepable(ray) && ray.elevationNumber == 0) {
             numberedSweeps = false;
             break;
         }
     }
     const auto sweepId = [numberedSweeps](const DecodedRay& ray) {
-        return numberedSweeps ? static_cast<int>(ray.elevationNumber)
-                              : static_cast<int>(std::lround(ray.elevationDegrees * 10.0F));
+        if (numberedSweeps) return static_cast<int>(ray.elevationNumber);
+        // raySweepable() bounds this to +/-3600, safely inside long.
+        return static_cast<int>(std::lround(ray.elevationDegrees * 10.0F));
     };
     std::vector<int> sweeps;
     for (const DecodedRay& ray : chunk.rays) {
-        if (ray.has(product)) sweeps.push_back(sweepId(ray));
+        if (ray.has(product) && raySweepable(ray)) sweeps.push_back(sweepId(ray));
     }
     std::sort(sweeps.begin(), sweeps.end());
     sweeps.erase(std::unique(sweeps.begin(), sweeps.end()), sweeps.end());
@@ -141,7 +172,7 @@ VolumeBrick buildVolumeBrick(const DecodedChunk& chunk, const ProductKind produc
     std::vector<std::uint8_t> measuredSweep(voxels, 0);
 
     for (const DecodedRay& ray : chunk.rays) {
-        if (!ray.has(product)) continue;
+        if (!ray.has(product) || !raySweepable(ray)) continue;
         const auto& field = ray.fields.at(productIndex);
         const int firstGate = ray.firstGateByProduct.at(productIndex);
         const int spacing = ray.gateSpacingByProduct.at(productIndex);
@@ -257,24 +288,39 @@ std::optional<float> sampleBrickNearest(const VolumeBrick& brick, const double x
 
 std::optional<BrickSample> sampleBrickTrilinear(const VolumeBrick& brick, const double xMeters,
                                                 const double yMeters, const double zMeters) {
-    if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0) return std::nullopt;
+    if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0 ||
+        !std::isfinite(brick.halfExtentMeters) || !std::isfinite(brick.topMeters) ||
+        !(brick.halfExtentMeters > 0.0) || !(brick.topMeters > 0.0) ||
+        !std::isfinite(brick.centerXMeters) || !std::isfinite(brick.centerYMeters)) {
+        return std::nullopt;
+    }
     if (!std::isfinite(xMeters) || !std::isfinite(yMeters) || !std::isfinite(zMeters)) {
         return std::nullopt;
     }
     const double localX = xMeters - brick.centerXMeters;
     const double localY = yMeters - brick.centerYMeters;
+    if (!std::isfinite(localX) || !std::isfinite(localY)) return std::nullopt;
     if (std::fabs(localX) > brick.halfExtentMeters || std::fabs(localY) > brick.halfExtentMeters ||
         zMeters < 0.0 || zMeters > brick.topMeters) {
         return std::nullopt;
     }
-    const auto axis = [](const double coord, const double span, const int count) {
-        const double cell = (coord / span) * static_cast<double>(count) - 0.5;
+    // normalized is [0, 1] by construction; derive it without the
+    // `coord + halfExtent` sum, which can overflow a hostile extent to inf/inf.
+    const auto axis = [](const double normalized, const int count) {
+        const double cell = normalized * static_cast<double>(count) - 0.5;
         const int lo = static_cast<int>(std::floor(cell));
         return std::pair<int, double>{lo, cell - static_cast<double>(lo)};
     };
-    const auto [ix, tx] = axis(localX + brick.halfExtentMeters, 2.0 * brick.halfExtentMeters, brick.nx);
-    const auto [iy, ty] = axis(localY + brick.halfExtentMeters, 2.0 * brick.halfExtentMeters, brick.ny);
-    const auto [iz, tz] = axis(zMeters, brick.topMeters, brick.nz);
+    const double normalizedX = (localX / brick.halfExtentMeters + 1.0) * 0.5;
+    const double normalizedY = (localY / brick.halfExtentMeters + 1.0) * 0.5;
+    const double normalizedZ = zMeters / brick.topMeters;
+    if (!std::isfinite(normalizedX) || !std::isfinite(normalizedY) ||
+        !std::isfinite(normalizedZ)) {
+        return std::nullopt;
+    }
+    const auto [ix, tx] = axis(normalizedX, brick.nx);
+    const auto [iy, ty] = axis(normalizedY, brick.ny);
+    const auto [iz, tz] = axis(normalizedZ, brick.nz);
 
     double accumulated = 0.0;
     double weightSum = 0.0;
@@ -307,7 +353,12 @@ std::optional<BrickSample> sampleBrickTrilinear(const VolumeBrick& brick, const 
 
 std::optional<EnuVector> brickSurfaceNormal(const VolumeBrick& brick, const double xMeters,
                                             const double yMeters, const double zMeters) {
-    if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0) return std::nullopt;
+    if (brick.nx <= 0 || brick.ny <= 0 || brick.nz <= 0 ||
+        !std::isfinite(brick.halfExtentMeters) || !std::isfinite(brick.topMeters) ||
+        !(brick.halfExtentMeters > 0.0) || !(brick.topMeters > 0.0) ||
+        !std::isfinite(brick.centerXMeters) || !std::isfinite(brick.centerYMeters)) {
+        return std::nullopt;
+    }
     const double hx = brick.halfExtentMeters / static_cast<double>(brick.nx);
     const double hy = brick.halfExtentMeters / static_cast<double>(brick.ny);
     const double hz = brick.topMeters / (2.0 * static_cast<double>(brick.nz));
@@ -336,6 +387,14 @@ std::optional<EnuVector> brickSurfaceNormal(const VolumeBrick& brick, const doub
 
 std::optional<RayBoxHit> intersectVolumeBox(const VolumeBrick& brick, const double eye[3],
                                             const double dir[3]) {
+    if (!std::isfinite(brick.centerXMeters) || !std::isfinite(brick.centerYMeters) ||
+        !std::isfinite(brick.halfExtentMeters) || brick.halfExtentMeters <= 0.0 ||
+        !std::isfinite(brick.topMeters) || brick.topMeters <= 0.0) {
+        return std::nullopt;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(eye[axis]) || !std::isfinite(dir[axis])) return std::nullopt;
+    }
     const double bounds[3][2] = {
         {brick.centerXMeters - brick.halfExtentMeters, brick.centerXMeters + brick.halfExtentMeters},
         {brick.centerYMeters - brick.halfExtentMeters, brick.centerYMeters + brick.halfExtentMeters},

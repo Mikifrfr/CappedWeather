@@ -42,6 +42,10 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
         const bool calibrationValid =
             std::isfinite(scale) && scale > 0.0F && std::isfinite(offset);
         double previous = missing;
+        // Only a gate that is itself inside the folding interval is a valid
+        // continuous reference. A preserved out-of-Nyquist value is already
+        // dealiased, so the next folded gate must not be snapped against it.
+        bool previousFolded = false;
         const double nyquist = rayNyquist(ray);
         const double interval = nyquist * 2.0;
         for (std::size_t gate = 0; gate < encodedValues.size(); ++gate) {
@@ -50,6 +54,7 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
                 // Missing/range-folded gate: the next valid gate must not be
                 // unfolded against a stale pre-gap value.
                 previous = missing;
+                previousFolded = false;
                 continue;
             }
             const double raw = (static_cast<double>(encoded) - static_cast<double>(offset)) /
@@ -65,9 +70,10 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
                         std::abs(raw) > options.maxPhysicalVelocityMetersPerSecond) {
                         values[gate] = missing;
                         previous = missing;
+                        previousFolded = false;
                         continue;
                     }
-                } else if (std::isfinite(previous) && interval > 0.0 &&
+                } else if (previousFolded && std::isfinite(previous) && interval > 0.0 &&
                            std::abs(raw - previous) > nyquist) {
                     value = closestFold(raw, previous, interval);
                     if (options.maxPhysicalVelocityMetersPerSecond > 0.0 &&
@@ -77,12 +83,14 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
                         // propagating the error to the next gate.
                         values[gate] = missing;
                         previous = missing;
+                        previousFolded = false;
                         continue;
                     }
                 }
             }
             values[gate] = static_cast<float>(value);
             previous = value;
+            previousFolded = std::abs(raw) <= nyquist;
         }
     }
 
@@ -136,6 +144,12 @@ ProcessedVelocity processVelocity(const DecodedChunk& chunk,
             const double nyquist = pairNyquist;
             for (std::size_t gate = 0; gate < commonGates; ++gate) {
                 if (!std::isfinite(current[gate]) || !std::isfinite(previous[gate])) continue;
+                // A value kept outside Nyquist by the radial pass is already
+                // dealiased: never fold it into a different interval here.
+                if (nyquist > 0.0 &&
+                    std::abs(static_cast<double>(current[gate])) > nyquist) {
+                    continue;
+                }
                 // Conditional azimuthal unfold: same Nyquist-gated rule as
                 // radial. Prevents a folded ray from dragging its neighbour
                 // into a stacked fold.

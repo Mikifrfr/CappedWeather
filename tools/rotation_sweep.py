@@ -20,12 +20,30 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from rotation_verify import (load_detections, load_reports, load_warnings,  # noqa: E402
-                             parse_window, verify)
+from rotation_verify import (DEFAULT_KINDS, DETECTION_HEADER, load_detections,  # noqa: E402
+                             load_reports, load_warnings, parse_window, verify)
+
+DEFAULT_SAME_SIGN_BOOST = "0,1.8"
+_REPLAY_SKIP_SUFFIXES = (".json", ".csv", ".geojson", ".log", ".md")
 
 
 def floats(value: str) -> list[float]:
     return [float(i) for i in value.split(",") if i.strip()]
+
+
+def has_replay_volumes(case: pathlib.Path) -> bool:
+    """True when the case directory has a file tools/rotation_replay would decode."""
+    if not case.is_dir():
+        return False
+    for entry in case.iterdir():
+        if not entry.is_file():
+            continue
+        if entry.name in ("volumes.json", "spc_rpts.csv"):
+            continue
+        if entry.suffix.lower() in _REPLAY_SKIP_SUFFIXES:
+            continue
+        return True
+    return False
 
 
 def main() -> int:
@@ -38,7 +56,7 @@ def main() -> int:
     p.add_argument("--min-reflect", default="20,30,35")
     p.add_argument("--max-dv", default="120")
     p.add_argument("--nyquist", default="28")
-    p.add_argument("--same-sign-boost", default="0,1.8",
+    p.add_argument("--same-sign-boost", default=DEFAULT_SAME_SIGN_BOOST,
                    help="comma list; 0 (the shipped default) disables the same-sign path")
     p.add_argument("--min-gate", default="5")
     p.add_argument("--single-tilt-tvs", default="0",
@@ -47,7 +65,7 @@ def main() -> int:
                    help="comma list of ROT minimumVelocitySpan")
     p.add_argument("--rot-shear", default="0.0015",
                    help="comma list of ROT minimumAzimuthalShear")
-    p.add_argument("--kinds", default="TVS,MESO")
+    p.add_argument("--kinds", default=DEFAULT_KINDS)
     p.add_argument("--radius-km", type=float, default=15.0)
     p.add_argument("--lead-min", type=float, default=-10.0)
     p.add_argument("--lead-max", type=float, default=45.0)
@@ -112,6 +130,7 @@ def main() -> int:
 
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
+    has_volumes = has_replay_volumes(args.case)
     combos = list(itertools.product(floats(args.meso_dv), floats(args.tvs_dv),
                                     floats(args.min_reflect), floats(args.max_dv),
                                     floats(args.same_sign_boost), floats(args.min_gate),
@@ -130,33 +149,50 @@ def main() -> int:
                "--rot-span", str(rotspan), "--rot-shear", str(rotshear), "--csv"]
         if det_path.exists() and not args.force:
             print(f"reuse {det_path.name}", flush=True)
+        elif null_case and not has_volumes:
+            # A quiet control must run hermetically: without replayable volumes
+            # it is explicitly zero detections/zero truth, not a replay crash.
+            det_path.write_text(DETECTION_HEADER + "\n", encoding="utf-8", newline="")
         else:
-            with det_path.open("w", encoding="utf-8", newline="") as stream:
-                subprocess.run(cmd, stdout=stream, check=True, env=env)
-        kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
-        dets = load_detections(det_path, kinds, window, allow_empty=null_case)
-        row: dict = {"meso_dv": meso, "tvs_dv": tvs, "min_reflect": ref, "max_dv": maxdv,
-                     "same_sign_boost": ssb, "min_gate": mingate,
-                     "single_tilt_tvs": sttvs, "rot_span": rotspan, "rot_shear": rotshear,
-                     "detections": len(dets), "tag": tag}
-        if null_case:
-            row["null_case"] = True
-        if not warnings and not reports:
-            m = verify(dets, [], args.lead_min, args.lead_max, args.radius_km, null_case=True)
-            row["null_pod"] = m.pod
-            row["null_far"] = m.far
-            row["null_detections"] = m.eligible_detections
-        else:
-            for name, events in (("warn", warnings), ("spc", reports)):
-                if not events:
-                    continue
-                m = verify(dets, events, args.lead_min, args.lead_max, args.radius_km)
-                row[f"{name}_pod"] = m.pod
-                row[f"{name}_far"] = m.far
-                row[f"{name}_csi"] = m.csi
-                row[f"{name}_hits"] = m.hits
-                row[f"{name}_events"] = m.events
-                row[f"{name}_lead_median"] = m.lead_median
+            if not has_volumes:
+                print(f"{args.case.name}: no replayable volumes in {args.case}; "
+                      "refusing to score", file=sys.stderr)
+                return 2
+            try:
+                with det_path.open("w", encoding="utf-8", newline="") as stream:
+                    subprocess.run(cmd, stdout=stream, check=True, env=env)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"{args.case.name}: replay failed: {exc}", file=sys.stderr)
+                return 2
+        try:
+            kinds = {k.strip().upper() for k in args.kinds.split(",") if k.strip()}
+            dets = load_detections(det_path, kinds, window, allow_empty=null_case)
+            row: dict = {"meso_dv": meso, "tvs_dv": tvs, "min_reflect": ref, "max_dv": maxdv,
+                         "same_sign_boost": ssb, "min_gate": mingate,
+                         "single_tilt_tvs": sttvs, "rot_span": rotspan, "rot_shear": rotshear,
+                         "detections": len(dets), "tag": tag}
+            if null_case:
+                row["null_case"] = True
+            if not warnings and not reports:
+                m = verify(dets, [], args.lead_min, args.lead_max, args.radius_km,
+                           null_case=True)
+                row["null_pod"] = m.pod
+                row["null_far"] = m.far
+                row["null_detections"] = m.eligible_detections
+            else:
+                for name, events in (("warn", warnings), ("spc", reports)):
+                    if not events:
+                        continue
+                    m = verify(dets, events, args.lead_min, args.lead_max, args.radius_km)
+                    row[f"{name}_pod"] = m.pod
+                    row[f"{name}_far"] = m.far
+                    row[f"{name}_csi"] = m.csi
+                    row[f"{name}_hits"] = m.hits
+                    row[f"{name}_events"] = m.events
+                    row[f"{name}_lead_median"] = m.lead_median
+        except (OSError, ValueError) as exc:
+            print(f"{args.case.name}: cannot score {tag}: {exc}", file=sys.stderr)
+            return 2
         # Rank key: warning CSI first (richer truth: 9 polygons vs 2 reports).
         results.append(row)
         print(f"{tag}: n={len(dets)} "

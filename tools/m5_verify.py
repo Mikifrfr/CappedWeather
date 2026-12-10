@@ -10,9 +10,15 @@ import json
 import math
 import pathlib
 import statistics
+import sys
 from dataclasses import asdict, dataclass
 
 UTC = dt.timezone.utc
+
+# Exact header tools/glm_replay --csv writes; also the header used when a quiet
+# control has no replayable data and must be scored as zero detections/truth.
+JUMP_HEADER = "time,kind,latitude,longitude,flash_rate_per_min,sigma_level,cell_x,cell_y"
+JUMP_COLUMNS = ("time", "kind", "latitude", "longitude", "sigma_level", "flash_rate_per_min")
 
 
 @dataclass(frozen=True)
@@ -54,13 +60,27 @@ def parse_time(value: str) -> dt.datetime:
 
 
 def load_jumps(path: pathlib.Path, allow_empty: bool = False) -> list[Jump]:
-    with path.open(newline="", encoding="utf-8") as stream:
-        rows = csv.DictReader(stream)
-        jumps = [
-            Jump(parse_time(row["time"]), float(row["latitude"]), float(row["longitude"]),
-                 float(row["sigma_level"]), float(row["flash_rate_per_min"]))
-            for row in rows if row["kind"].strip() == "JUMP_START"
-        ]
+    # utf-8-sig: a BOM must not hide the header from DictReader.
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        reader = csv.DictReader(stream)
+        fieldnames = [str(name).strip() for name in (reader.fieldnames or [])]
+        missing = [column for column in JUMP_COLUMNS if column not in fieldnames]
+        if missing:
+            raise ValueError(f"{path}: missing jump column(s): {', '.join(missing)}")
+        jumps = []
+        for line, row in enumerate(reader, 2):
+            if str(row.get("kind") or "").strip() != "JUMP_START":
+                continue
+            try:
+                jumps.append(
+                    Jump(parse_time(str(row.get("time") or "")),
+                         float(str(row.get("latitude") or "")),
+                         float(str(row.get("longitude") or "")),
+                         float(str(row.get("sigma_level") or "")),
+                         float(str(row.get("flash_rate_per_min") or "")))
+                )
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{path}:{line}: invalid JUMP_START row: {exc}") from None
     if not jumps and not allow_empty:
         raise ValueError(f"{path}: no JUMP_START rows")
     return jumps
@@ -203,10 +223,14 @@ def main() -> int:
     parser.add_argument("--json-out", type=pathlib.Path)
     args = parser.parse_args()
     phenomena = {item.strip().upper() for item in args.phenomena.split(",") if item.strip()}
-    metrics = verify(load_jumps(args.events, allow_empty=args.null_case),
-                     load_warnings(args.warnings, phenomena),
-                     args.lead_min, args.lead_max, args.radius_km, args.domain_margin_deg,
-                     null_case=args.null_case)
+    try:
+        metrics = verify(load_jumps(args.events, allow_empty=args.null_case),
+                         load_warnings(args.warnings, phenomena),
+                         args.lead_min, args.lead_max, args.radius_km, args.domain_margin_deg,
+                         null_case=args.null_case)
+    except (OSError, ValueError) as exc:
+        print(f"m5_verify: {exc}", file=sys.stderr)
+        return 2
     payload = asdict(metrics)
     print(json.dumps(payload, indent=2))
     if args.json_out:

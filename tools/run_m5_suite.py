@@ -13,11 +13,20 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from m5_verify import load_jumps, load_warnings, parse_time, verify  # noqa: E402
+from m5_verify import JUMP_HEADER, load_jumps, load_warnings, parse_time, verify  # noqa: E402
 
 
 def floats(value: str) -> list[float]:
     return [float(item) for item in value.split(",") if item.strip()]
+
+
+def has_glm_data(path: pathlib.Path) -> bool:
+    """True when the path holds something tools/glm_replay can decode (.nc)."""
+    if not path.exists():
+        return False
+    if path.is_file():
+        return True
+    return any(entry.suffix.lower() == ".nc" for entry in path.rglob("*.nc"))
 
 
 def main() -> int:
@@ -46,31 +55,49 @@ def main() -> int:
         case_results = []
         for case in cases:
             null_case = bool(case.get("null_case") or case.get("expect_no_truth"))
+            data_dir = root / case["glm_dir"]
+            has_data = has_glm_data(data_dir)
             event_path = args.output / f"{case['id']}-c{cell:g}-r{min_rate:g}-w{window:g}.csv"
-            command = [str(args.replay), str(root / case["glm_dir"]), "--cell", str(cell),
+            command = [str(args.replay), str(data_dir), "--cell", str(cell),
                        "--min-rate", str(min_rate), "--window", str(window),
                        "--resolution", str(resolution), "--csv"]
             environment = os.environ.copy()
             if args.runtime_bin:
                 environment["PATH"] = str(args.runtime_bin) + os.pathsep + environment.get("PATH", "")
-            if not (args.reuse_events and event_path.exists()):
-                with event_path.open("w", encoding="utf-8", newline="") as stream:
-                    subprocess.run(command, stdout=stream, check=True, env=environment)
-            warnings_path = root / case["warnings"] if case.get("warnings") else None
-            warnings = (load_warnings(warnings_path, set(case.get("phenomena", ["TO", "SV"])))
-                        if warnings_path else [])
-            jumps = load_jumps(event_path, allow_empty=null_case)
-            if case.get("coverage_windows"):
-                windows = [(parse_time(start), parse_time(end))
-                           for start, end in case["coverage_windows"]]
-                warnings = [warning for warning in warnings
-                            if any(start <= warning.issue < end for start, end in windows)]
-                jumps = [jump for jump in jumps
-                         if any(start <= jump.time < end for start, end in windows)]
-            metrics = verify(jumps, warnings,
-                             case.get("lead_min", 0), case.get("lead_max", 120),
-                             case.get("radius_km", 35), case.get("domain_margin_deg", 1.0),
-                             null_case=null_case)
+            if null_case and not has_data:
+                # A quiet control must run hermetically: no data means zero
+                # detections, never a replay invocation that cannot succeed.
+                event_path.write_text(JUMP_HEADER + "\n", encoding="utf-8", newline="")
+            elif not (args.reuse_events and event_path.exists()):
+                if not has_data:
+                    print(f"{case['id']}: replay data missing (no GLM .nc files): {data_dir}",
+                          file=sys.stderr)
+                    return 2
+                try:
+                    with event_path.open("w", encoding="utf-8", newline="") as stream:
+                        subprocess.run(command, stdout=stream, check=True, env=environment)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"{case['id']}: replay failed: {exc}", file=sys.stderr)
+                    return 2
+            try:
+                warnings_path = root / case["warnings"] if case.get("warnings") else None
+                warnings = (load_warnings(warnings_path, set(case.get("phenomena", ["TO", "SV"])))
+                            if warnings_path else [])
+                jumps = load_jumps(event_path, allow_empty=null_case)
+                if case.get("coverage_windows"):
+                    windows = [(parse_time(start), parse_time(end))
+                               for start, end in case["coverage_windows"]]
+                    warnings = [warning for warning in warnings
+                                if any(start <= warning.issue < end for start, end in windows)]
+                    jumps = [jump for jump in jumps
+                             if any(start <= jump.time < end for start, end in windows)]
+                metrics = verify(jumps, warnings,
+                                 case.get("lead_min", 0), case.get("lead_max", 120),
+                                 case.get("radius_km", 35), case.get("domain_margin_deg", 1.0),
+                                 null_case=null_case)
+            except (OSError, ValueError) as exc:
+                print(f"{case['id']}: cannot score case: {exc}", file=sys.stderr)
+                return 2
             payload = metrics.__dict__.copy()
             payload["id"] = case["id"]
             payload["null_case"] = null_case

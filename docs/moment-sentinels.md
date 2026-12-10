@@ -98,7 +98,7 @@ were not touched.
   with `momentGateState(samples[i].chunk->momentEncoding, raw)`. `Missing` sets
   `RainfallGateIncomplete`, `BelowThreshold` stays zero depth with no flag,
   `Undetermined` (legacy spill) keeps the old reading. Limitation 8 of
-  `docs/rainfall-validation.md` is struck; the closed-form coverage is
+  `docs/archive/rainfall-validation.md` is struck; the closed-form coverage is
   `testRainfallSentinelConvention` in `core_tests` (same gate missing in one
   volume and below threshold in the next, ODIM's swapped codes, `Unknown`).
 - ~~manager: copy `momentEncoding` in `MainWindow::acceptDecodedChunk`~~

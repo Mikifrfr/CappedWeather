@@ -664,7 +664,6 @@ private:
     quint64 overlayGeneration_ = 0;
     quint64 overlayImageGeneration_ = 0;
     bool overlayBuildPending_ = false;
-    std::atomic<int> overlayRequestId_{0};
     std::shared_ptr<const EchoGateGeometry> echoGeometry_;
     double maximumRangeMeters_ = 230000.0;
     QImage weatherOverlayImage_;

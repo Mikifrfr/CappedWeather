@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(CappedWeather VERSION 0.7.0 LANGUAGES C CXX)
+project(CappedWeather VERSION 1.0.0 LANGUAGES C CXX)
+
+# CMake 4 warns while resolving Windows runtime dependencies unless this policy
+# is set; NEW normalizes paths before matching, which is what the install-time
+# DLL harvest wants.
+if(POLICY CMP0207)
+    cmake_policy(SET CMP0207 NEW)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -162,6 +169,13 @@ endif()
 if(BUILD_TESTING)
     add_executable(cappedweather_core_tests
         tests/core_tests.cpp
+        tests/core_tests_harness.hpp
+        tests/core_tests_helpers.cpp
+        tests/core_tests_products.cpp
+        tests/core_tests_detectors.cpp
+        tests/core_tests_io.cpp
+        tests/core_tests_environment.cpp
+        tests/core_tests_volume_lightning.cpp
     )
     target_link_libraries(cappedweather_core_tests PRIVATE cappedweather_core)
     if(CAPPEDWEATHER_NETCDF_TARGET)
@@ -169,6 +183,28 @@ if(BUILD_TESTING)
             CAPPEDWEATHER_EXPECT_NETCDF=1)
     endif()
     add_test(NAME cappedweather_core_tests COMMAND cappedweather_core_tests)
+
+    # AUDIT_REPORT.md regression lanes. One translation unit per verification
+    # lane keeps parallel workers off a shared test file; the runner executes
+    # every lane so a failure in one lane does not hide the others.
+    add_executable(cappedweather_audit_tests
+        tests/audit_tests_main.cpp
+        tests/audit_decoder_tests.cpp
+        tests/audit_volume_tests.cpp
+        tests/audit_meteorology_tests.cpp
+    )
+    target_include_directories(cappedweather_audit_tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(cappedweather_audit_tests PRIVATE cappedweather_core)
+    if(CAPPEDWEATHER_NETCDF_TARGET)
+        target_compile_definitions(cappedweather_audit_tests PRIVATE
+            CAPPEDWEATHER_EXPECT_NETCDF=1)
+    endif()
+    if(CAPPEDWEATHER_HDF5_TARGET)
+        target_compile_definitions(cappedweather_audit_tests PRIVATE
+            CAPPEDWEATHER_EXPECT_HDF5=1)
+    endif()
+    add_test(NAME cappedweather_audit_tests COMMAND cappedweather_audit_tests)
 endif()
 
 add_executable(glm_replay tools/glm_replay.cpp)
@@ -216,6 +252,12 @@ if(CAPPEDWEATHER_BUILD_APP)
             src/app/glm_source.hpp
             src/app/main_window.cpp
             src/app/main_window.hpp
+            src/app/main_window_internal.hpp
+            src/app/main_window_dialogs.cpp
+            src/app/main_window_export.cpp
+            src/app/main_window_network.cpp
+            src/app/main_window_panels.cpp
+            src/app/main_window_playback.cpp
             src/app/nexrad_source.cpp
             src/app/nexrad_source.hpp
             src/app/opera_source.cpp
@@ -226,6 +268,11 @@ if(CAPPEDWEATHER_BUILD_APP)
             src/app/placefile_source.hpp
             src/app/radar_map_canvas.cpp
             src/app/radar_map_canvas.hpp
+            src/app/radar_map_canvas_internal.cpp
+            src/app/radar_map_canvas_internal.hpp
+            src/app/radar_map_canvas_overlays.cpp
+            src/app/radar_map_canvas_rasters.cpp
+            src/app/radar_map_canvas_volume.cpp
             src/app/volume_camera.hpp
             src/app/volume_canvas.cpp
             src/app/volume_canvas.hpp
@@ -344,6 +391,25 @@ if(CAPPEDWEATHER_BUILD_APP)
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${CAPPEDWEATHER_QT_ROOT}/plugins"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CAPPEDWEATHER_QT_ROOT}/bin"
             )
+
+            # P0-7 / P0-8 / P2-11 / P2-12: 3D request lifecycle and ticket
+            # ordering. Links the UI library only because the renderer queue
+            # lives there; the test runs offscreen and skips GPU work when no
+            # RHI device is available.
+            qt_add_executable(cappedweather_audit_ui_tests
+                tests/audit_concurrency_tests.cpp
+            )
+            target_include_directories(cappedweather_audit_ui_tests
+                PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(cappedweather_audit_ui_tests PRIVATE
+                cappedweather_ui
+            )
+            add_test(NAME cappedweather_audit_ui_tests
+                COMMAND cappedweather_audit_ui_tests -platform offscreen)
+            set_tests_properties(cappedweather_audit_ui_tests PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${CAPPEDWEATHER_QT_ROOT}/plugins"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CAPPEDWEATHER_QT_ROOT}/bin"
+            )
         endif()
 
         if(CAPPEDWEATHER_QT_MULTIMEDIA)
@@ -381,16 +447,6 @@ if(CAPPEDWEATHER_BUILD_APP)
             )
         endif()
 
-        qt_add_executable(cappedweather_live_glm_probe
-            tests/live_glm_probe.cpp
-        )
-        target_link_libraries(cappedweather_live_glm_probe PRIVATE cappedweather_ui)
-
-        qt_add_executable(cappedweather_live_opera_probe
-            tests/live_opera_probe.cpp
-        )
-        target_link_libraries(cappedweather_live_opera_probe PRIVATE cappedweather_ui)
-
         qt_add_executable(rotation_replay
             tools/rotation_replay.cpp
         )
@@ -400,16 +456,6 @@ if(CAPPEDWEATHER_BUILD_APP)
             tools/mosaic_probe.cpp
         )
         target_link_libraries(mosaic_probe PRIVATE cappedweather_ui)
-
-        qt_add_executable(offline_pack
-            tools/offline_pack.cpp
-        )
-        target_link_libraries(offline_pack PRIVATE cappedweather_ui)
-
-        qt_add_executable(verify_layers
-            tools/verify_layers.cpp
-        )
-        target_link_libraries(verify_layers PRIVATE cappedweather_ui)
 
         find_package(Qt6 6.4 COMPONENTS Test QUIET)
         if(TARGET Qt6::Test)
@@ -451,24 +497,6 @@ if(CAPPEDWEATHER_BUILD_APP)
                 cappedweather_ui
                 Qt6::Test
             )
-
-            qt_add_executable(goes_paint_bench
-                tools/goes_paint_bench.cpp
-            )
-            target_link_libraries(goes_paint_bench PRIVATE
-                cappedweather_ui
-                Qt6::Test
-            )
-
-            qt_add_executable(overlay_probe
-                tools/overlay_probe.cpp
-            )
-            target_link_libraries(overlay_probe PRIVATE cappedweather_ui)
-
-            qt_add_executable(volume_timing_probe
-                tools/volume_timing_probe.cpp
-            )
-            target_link_libraries(volume_timing_probe PRIVATE cappedweather_ui)
 
             qt_add_executable(volume3d_probe
                 tools/volume3d_probe.cpp
@@ -592,6 +620,43 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION .)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/README.md" DESTINATION .)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/release-notes-v1.0.0.md")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/release-notes-v1.0.0.md"
+        DESTINATION . RENAME RELEASE-NOTES.md)
+endif()
+
+# Shader sources are installed next to the binary even though the release
+# executables embed the baked .qsb: packagers and downstream builders use them
+# to verify the shipped 3D path, and the AGPL corresponding-source promise is
+# easier to audit when the GLSL travels with the program. The install step is
+# also what packaging/*.sh check for fail-closed.
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/app/shaders/"
+    DESTINATION share/cappedweather/shaders
+    FILES_MATCHING
+        PATTERN "*.vert"
+        PATTERN "*.frag"
+        PATTERN "*.comp"
+)
+
+# Runtime data subset. The raw replay corpus under data/ is ~1.9 GB and is
+# source-only (data/README.md explains why); packages carry only the small
+# manifests and warning truth needed to describe the verification cases.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/README.md"
+    DESTINATION data
+)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/verification/cases.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/verification/20250516-warnings.geojson"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/verification/20250518-warnings.geojson"
+    DESTINATION data/verification
+)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/rotation_cases/cases.json"
+    DESTINATION data/rotation_cases
+)
 
 set(CPACK_PACKAGE_NAME "CappedWeather")
 set(CPACK_PACKAGE_VENDOR "Mikifrfr")

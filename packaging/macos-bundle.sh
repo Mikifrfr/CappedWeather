@@ -48,6 +48,12 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 DIST_DIR="${DIST_DIR:-dist}"
+# Qt's deploy script runs from cmake --install and requires an absolute prefix;
+# a relative dist/ path makes qt6_deploy_qt_conf abort mid-install.
+case "$DIST_DIR" in
+    /*) ;;
+    *) DIST_DIR="$(pwd)/$DIST_DIR" ;;
+esac
 APP="${DIST_DIR}/CappedWeather.app"
 BIN="${APP}/Contents/MacOS/CappedWeather"
 FW="${APP}/Contents/Frameworks"
@@ -178,6 +184,42 @@ PLIST="${APP}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string CappedWeather.icns" "$PLIST" 2>/dev/null ||
     /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile CappedWeather.icns" "$PLIST"
 cp -f LICENSE "${APP}/Contents/Resources/LICENSE"
+cp -f README.md "${APP}/Contents/Resources/README.md"
+
+# --- 5b. shader sources + runtime data inside the bundle --------------------
+# cmake --install puts these under the prefix; the .app is the only thing in
+# the tarball, so copy them into Contents/Resources and fail if either is
+# absent. The raw replay corpus is source-only; only the manifests/warnings
+# travel.
+INSTALL_SHADERS="${DIST_DIR}/share/cappedweather/shaders"
+INSTALL_DATA="${DIST_DIR}/data"
+if [ ! -f "${INSTALL_SHADERS}/volume.vert" ] || [ ! -f "${INSTALL_SHADERS}/volume.frag" ]; then
+    echo "error: shader sources missing from the install tree (${INSTALL_SHADERS})" >&2
+    echo "       cmake --install must install share/cappedweather/shaders." >&2
+    exit 1
+fi
+if [ ! -f "${INSTALL_DATA}/verification/cases.json" ]; then
+    echo "error: runtime data subset missing from the install tree (${INSTALL_DATA})" >&2
+    exit 1
+fi
+rm -rf "${APP}/Contents/Resources/shaders" "${APP}/Contents/Resources/data"
+mkdir -p "${APP}/Contents/Resources/shaders" "${APP}/Contents/Resources/data"
+cp -f "${INSTALL_SHADERS}"/*.vert "${INSTALL_SHADERS}"/*.frag \
+    "${APP}/Contents/Resources/shaders/"
+cp -R "${INSTALL_DATA}/." "${APP}/Contents/Resources/data/"
+cp -f docs/release-notes-v1.0.0.md "${APP}/Contents/Resources/RELEASE-NOTES.md"
+for required in \
+    "${APP}/Contents/MacOS/CappedWeather" \
+    "${APP}/Contents/Resources/LICENSE" \
+    "${APP}/Contents/Resources/shaders/volume.vert" \
+    "${APP}/Contents/Resources/shaders/volume.frag" \
+    "${APP}/Contents/Resources/data/verification/cases.json" \
+    "${APP}/Contents/Resources/data/rotation_cases/cases.json"; do
+    if [ ! -f "$required" ]; then
+        echo "error: required bundle file missing: $required" >&2
+        exit 1
+    fi
+done
 
 # --- 6. ad-hoc signature ---------------------------------------------------
 # --deep is deprecated for signed distribution builds but is exactly right

@@ -35,7 +35,7 @@ struct VolumeBrick {
     double centerYMeters = 0.0;
     ProductKind product = ProductKind::Reflectivity;
     bool incomplete = false; // partial volume: render what exists, say so
-    std::vector<std::uint8_t> value;   // normalized 0..255, max wins on collision
+    std::vector<std::uint8_t> value;   // normalized 0..255; reflectivity max, other products first-wins (see buildVolumeBrick)
     // 1 where a voxel carries a value: measured (a gate splatted it) or
     // reconstructed (filled between two measured gates on the same column).
     std::vector<std::uint8_t> present;

@@ -14,7 +14,9 @@ Live WSR-88D / TDWR Level II radar viewer in Qt6/C++. It also handles European O
 
 ## Download
 
-Grab the latest build from the [Releases page](https://github.com/Mikifrfr/CappedWeather/releases):
+Grab the latest build from the [Releases page](https://github.com/Mikifrfr/CappedWeather/releases). What changed in this release: [v1.0.0 release notes](docs/release-notes-v1.0.0.md).
+
+Packages:
 
 - **Windows**: `CappedWeather-*-Windows-*.exe` is a one-click NSIS installer (Start-menu shortcut, bundled Qt + BZip2 + netCDF + HDF5). Prefer portable? `CappedWeather-*-Windows-*.zip`: unzip and run `CappedWeather.exe`, no install needed.
 - **Linux**: `CappedWeather-v*-Linux-x86_64.tgz`: extract and run `./AppDir/AppRun` (built on Ubuntu 22.04, runs on newer distros too).
@@ -56,7 +58,7 @@ Release assets are built from tags (`v*`) by `.github/workflows/release.yml` wit
 
 ### Analysis
 
-- TVS / mesocyclone markers (NSSL-style couplet heuristic), rotation/shear overlay, VIL-density hail cores with guidance size ranges, and polarimetric debris confirmation at live couplets. Per-storm tracks with +10/+20/+30 min extrapolation. Guidance only, never warnings ([rotation validation](docs/rotation-validation.md), [hail/TDS validation](docs/severe-hail-tds-validation.md)).
+- TVS / mesocyclone markers (NSSL-style couplet heuristic), rotation/shear overlay, VIL-density hail cores with guidance size ranges, and polarimetric debris confirmation at live couplets. Per-storm tracks with +10/+20/+30 min extrapolation. Guidance only, never warnings ([rotation validation](docs/archive/rotation-validation.md), [hail/TDS validation](docs/archive/severe-hail-tds-validation.md)).
 - Measure (great-circle range/bearing), beam height, scan diagnostics with per-tilt table and VAD wind profile ([derived products](docs/derived-products.md)), and modeless multi-tilt cross-sections with CSV export.
 - Scoped Archive-II case loading (local files or an AWS time window), shareable case-pack export/import, and a GR-compatible placefile subset ([limits](docs/placefiles-and-archives.md)).
 
@@ -90,7 +92,7 @@ The desktop app additionally needs:
 | Live lightning | `netcdf-c` via vcpkg | `libnetcdf-dev` | `netcdf-c` via vcpkg (`arm64-osx`) |
 | European volumes | `hdf5` via vcpkg | `libhdf5-dev` | `hdf5` via vcpkg (`arm64-osx`) |
 
-Production builds fail fast without netCDF/HDF5 (`CAPPEDWEATHER_REQUIRE_NETCDF/HDF5=ON`); stub-only dev builds opt out with `=OFF`. See `.github/workflows/release.yml` for the exact release recipe. Windows packages come from CPack (NSIS + ZIP), Linux from `packaging/linux-appdir.sh` (linuxdeploy AppDir), macOS from `packaging/macos-bundle.sh` (macdeployqt + `install_name_tool` fixups + ad-hoc signature). Live-network smoke tests in `tests/` hit only real public NOAA/NWS endpoints; `build/cappedweather_live_gui_probe <out.png>` is the first-echo check used to promote a mac artifact out of preview.
+Production builds fail fast without netCDF/HDF5 (`CAPPEDWEATHER_REQUIRE_NETCDF/HDF5=ON`); stub-only dev builds opt out with `=OFF`. Tag builds also set `CAPPEDWEATHER_REQUIRE_SHADER_TOOLS=ON` so the 3D volume cannot ship with only the embedded HLSL path. See `.github/workflows/release.yml` for the exact release recipe. Windows portable packages come from `packaging/windows-bundle.ps1` (ZIP plus installer from CPack/NSIS), Linux from `packaging/linux-appdir.sh` (linuxdeploy AppDir), macOS from `packaging/macos-bundle.sh` (macdeployqt + `install_name_tool` fixups + ad-hoc signature). Every packager checks for the executable, LICENSE, shader sources, and the small `data/` subset before writing its artifact. Live-network smoke tests in `tests/` hit only real public NOAA/NWS endpoints; `build/cappedweather_live_gui_probe <out.png>` is the first-echo check used to promote a mac artifact out of preview.
 
 ## Data sources
 

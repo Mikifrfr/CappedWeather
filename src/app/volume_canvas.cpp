@@ -1,4 +1,5 @@
 #include "app/volume_canvas.hpp"
+#include "app/volume_frame_queue.hpp"
 
 #include <rhi/qrhi.h>
 #include <rhi/qshader.h>
@@ -7,11 +8,9 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QMutex>
 #include <QOffscreenSurface>
 #include <QThread>
 #include <QVarLengthArray>
-#include <QWaitCondition>
 
 #include <algorithm>
 #include <atomic>
@@ -988,46 +987,17 @@ public:
     VolumeGpuFrame submit(const std::shared_ptr<const VolumeBrick>& brick,
                           const VolumeCamera& camera, const std::vector<RgbaStop>& stops,
                           const int opacityPercent, const QSize& pixelSize) {
-        QMutexLocker lock(&mutex_);
-        // Every request carries its own monotonic ticket. The GPU thread answers
-        // one request at a time, but a caller must wait for its own answer: with
-        // two panels queued, whichever waiter woke first used to copy reply_ and
-        // could hand the other panel's frame to the wrong caller.
-        const std::uint64_t ticket = ++nextTicket_;
-        // Several 3D panels share this device: queue behind whichever frame is
-        // in flight rather than overwriting its request, and behind an
-        // unconsumed reply so a late caller cannot overwrite it before its owner
-        // has copied it out.
-        while ((inFlight_ || replyPending_) && isRunning()) {
-            if (!wake_.wait(&mutex_, kFrameTimeoutMs)) {
-                if (!inFlight_ && !replyPending_) break;
-                return timeoutFrame();
-            }
-        }
-        if (!isRunning()) {
-            VolumeGpuFrame frame;
-            frame.error = QStringLiteral("GPU 3D thread is not running");
-            return frame;
-        }
-        request_ = Request{brick, camera, stops, opacityPercent, pixelSize};
-        requestTicket_ = ticket;
-        haveRequest_ = true;
-        inFlight_ = true;
-        wake_.wakeAll();
-        while (replyTicket_ != ticket) {
-            if (!wake_.wait(&mutex_, kFrameTimeoutMs)) {
-                if (replyTicket_ == ticket) break;
-                // The GPU may still finish this request; tell it the reply has
-                // no reader so it is dropped instead of blocking every later
-                // caller behind an answer nobody will take.
-                abandonedTicket_ = ticket;
-                return timeoutFrame();
-            }
-        }
-        VolumeGpuFrame frame = reply_;
-        replyPending_ = false;
-        wake_.wakeAll();
-        return frame;
+        // Every request gets its own monotonic ticket; the queue hands back only
+        // the reply whose ticket matches this caller (P0-8). Several 3D panels
+        // share this device, so a request also queues behind whichever frame is
+        // in flight and behind an unconsumed reply.
+        return queue_.submit(
+            Request{brick, camera, stops, opacityPercent, pixelSize}, kFrameTimeoutMs,
+            [this] { return isRunning(); }, [] { return timeoutFrame(); }, [] {
+                VolumeGpuFrame frame;
+                frame.error = QStringLiteral("GPU 3D thread is not running");
+                return frame;
+            });
     }
 
 protected:
@@ -1036,31 +1006,13 @@ protected:
         for (;;) {
             Request request;
             std::uint64_t ticket = 0;
-            {
-                QMutexLocker lock(&mutex_);
-                while (!haveRequest_) wake_.wait(&mutex_);
-                request = request_;
-                ticket = requestTicket_;
-                haveRequest_ = false;
-            }
+            queue_.waitTake(&request, &ticket);
             VolumeGpuFrame frame =
                 scene.renderFrame(request.brick, request.camera, request.stops,
                                   request.opacityPercent, request.pixelSize);
             frames.store(scene.frameCount(), std::memory_order_relaxed);
             uploads.store(scene.uploadCount(), std::memory_order_relaxed);
-            {
-                QMutexLocker lock(&mutex_);
-                inFlight_ = false;
-                if (abandonedTicket_ == ticket) {
-                    // The caller timed out and will never read this reply.
-                    abandonedTicket_ = 0;
-                } else {
-                    reply_ = std::move(frame);
-                    replyTicket_ = ticket;
-                    replyPending_ = true;
-                }
-                wake_.wakeAll();
-            }
+            queue_.publish(ticket, std::move(frame));
         }
     }
 
@@ -1079,17 +1031,7 @@ private:
         return frame;
     }
 
-    QMutex mutex_;
-    QWaitCondition wake_;
-    bool haveRequest_ = false;
-    bool inFlight_ = false;
-    bool replyPending_ = false;
-    std::uint64_t nextTicket_ = 0;
-    std::uint64_t requestTicket_ = 0;
-    std::uint64_t replyTicket_ = 0;
-    std::uint64_t abandonedTicket_ = 0;
-    Request request_;
-    VolumeGpuFrame reply_;
+    FrameTicketQueue<Request, VolumeGpuFrame> queue_;
 };
 
 } // namespace

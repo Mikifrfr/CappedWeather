@@ -130,7 +130,10 @@ bool readAttrDouble(const hid_t object, const char* name, double* out) {
     H5Handle attrSpace;
     attrSpace.id = H5Aget_space(attr.id);
     attrSpace.close = H5Sclose;
-    if (!attrSpace.valid() || H5Sget_simple_extent_ndims(attrSpace.id) != 0) return false;
+    if (!attrSpace.valid() || H5Sget_simple_extent_type(attrSpace.id) != H5S_SCALAR ||
+        H5Sget_simple_extent_ndims(attrSpace.id) != 0) {
+        return false;
+    }
     const hid_t type = H5Aget_type(attr.id);
     H5Handle typeHandle;
     typeHandle.id = type;
@@ -166,7 +169,10 @@ bool readAttrString(const hid_t object, const char* name, std::string* out) {
     H5Handle attrSpace;
     attrSpace.id = H5Aget_space(attr.id);
     attrSpace.close = H5Sclose;
-    if (!attrSpace.valid() || H5Sget_simple_extent_ndims(attrSpace.id) != 0) return false;
+    if (!attrSpace.valid() || H5Sget_simple_extent_type(attrSpace.id) != H5S_SCALAR ||
+        H5Sget_simple_extent_ndims(attrSpace.id) != 0) {
+        return false;
+    }
     const hid_t type = H5Aget_type(attr.id);
     H5Handle typeHandle;
     typeHandle.id = type;
@@ -438,9 +444,14 @@ bool readOdimGeometry(const hid_t file, const hid_t dataset, const bool rstartIn
                 azimuth = startAz[ray];
                 if (!stopAz.empty()) {
                     // Wrap-aware midpoint: a 359.5->0.5 ray centers on 0, not 180.
-                    double half = stopAz[ray] - startAz[ray];
-                    half = std::fmod(half + 540.0, 360.0) - 180.0;
-                    azimuth = startAz[ray] + half * 0.5;
+                    // Normalize the span to (-180, 180]; the old
+                    // fmod(delta + 540, 360) - 180 form mapped an exact 180
+                    // degree span to -180 and rotated the ray to the opposite
+                    // half of the circle.
+                    double delta = std::fmod(stopAz[ray] - startAz[ray], 360.0);
+                    if (delta < 0.0) delta += 360.0;
+                    if (delta > 180.0) delta -= 360.0;
+                    azimuth = startAz[ray] + delta * 0.5;
                 }
             } else if (haveScalarStart) {
                 azimuth = scalarStart + static_cast<double>(ray) * uniformStep;

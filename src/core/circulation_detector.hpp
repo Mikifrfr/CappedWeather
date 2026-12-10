@@ -59,7 +59,7 @@ struct CirculationConfig {
     double minGateRangeSlope = 0.02;  // m/s per km; 0 = fixed gate (legacy)
     double minReflectivityDbz = 35.0;  // couplet gate must sit in a convective
     // core, not stratiform echo. Tuned on 68 archived tornadic volumes
-    // (KPAH/Moore/Hackleburg, docs/rotation-validation.md): 35 halves false
+    // (KPAH/Moore/Hackleburg, docs/archive/rotation-validation.md): 35 halves false
     // alarms vs 20 at a cost of ~2 warning hits in 243, and tops SPC CSI.
     // Without any guard, clear-air noise and static ground clutter (which
     // repeats every volume, defeating time persistence) generate bogus couplets.

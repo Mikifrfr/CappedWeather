@@ -83,7 +83,36 @@ export PATH="$PLUGIN_DIR:$PATH"
 
 # AGPL-3.0-or-later: license text travels with the binary.
 cp -f LICENSE AppDir/LICENSE
+cp -f README.md AppDir/README.md
 cp -f packaging/CappedWeather.desktop AppDir/CappedWeather.desktop
+
+# Runtime payload: shader sources and the small data subset. The raw replay
+# corpus is source-only (~1.9 GB); packages carry only the manifests and the
+# warning GeoJSON. Release checks below fail closed if any of it is missing.
+mkdir -p AppDir/usr/share/cappedweather/shaders
+cp -f src/app/shaders/*.vert src/app/shaders/*.frag AppDir/usr/share/cappedweather/shaders/
+mkdir -p AppDir/data/verification AppDir/data/rotation_cases
+cp -f data/README.md AppDir/data/README.md
+cp -f data/verification/cases.json AppDir/data/verification/cases.json
+cp -f data/verification/*-warnings.geojson AppDir/data/verification/
+cp -f data/rotation_cases/cases.json AppDir/data/rotation_cases/cases.json
+cp -f docs/release-notes-v1.0.0.md AppDir/RELEASE-NOTES.md
+
+# Fail closed: the tarball must contain the program, license, shaders, and
+# data. A package missing any of these is not publishable.
+for required in \
+    AppDir/usr/bin/CappedWeather \
+    AppDir/LICENSE \
+    AppDir/README.md \
+    AppDir/usr/share/cappedweather/shaders/volume.vert \
+    AppDir/usr/share/cappedweather/shaders/volume.frag \
+    AppDir/data/verification/cases.json \
+    AppDir/data/rotation_cases/cases.json; do
+    if [ ! -f "$required" ]; then
+        echo "error: required package file missing: $required" >&2
+        exit 1
+    fi
+done
 
 tar czf "$OUT_TGZ" AppDir
 echo "Wrote $OUT_TGZ"

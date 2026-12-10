@@ -257,6 +257,14 @@ std::optional<std::vector<LightningFlash>> readGlmL2Lcfa(const std::string& path
         nc_close(ncid);
         return std::vector<LightningFlash>{};
     }
+    // A 20-second LCFA granule carries hundreds of flashes. Refuse a declared
+    // extent far beyond any real granule instead of trying to allocate it: a
+    // malformed dimension must fail closed, not exhaust memory.
+    constexpr std::size_t kMaxFlashes = 1000000;
+    if (dimsOk && flashCount > kMaxFlashes) {
+        nc_close(ncid);
+        return std::nullopt;
+    }
     if (dimsOk && !std::isfinite(productTime)) {
         nc_close(ncid);
         return std::nullopt;

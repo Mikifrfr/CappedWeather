@@ -33,7 +33,7 @@ Rules for the annotation:
   * it must sit on the flagged line or within 4 lines above it.
 
 The gate deliberately does not catch (documented in
-docs/validation-honesty-gate.md):
+docs/archive/validation-honesty-gate.md):
   * a synthetic VolumeBrick/Level2 file written to disk by a tool;
   * overlay frames (GOES/HRRR/mosaic) -- hermetic georeference tests build
     spec-shaped subwindows on purpose and are not radar moments;
@@ -110,13 +110,18 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _walk_error(error: OSError) -> None:
+    raise error
+
+
 def iter_files(root: Path, suffixes: set[str], subdirs: tuple[str, ...] = ()) -> list[Path]:
     bases = [root / d for d in subdirs] if subdirs else [root]
     found: list[Path] = []
     for base in bases:
         if not base.exists():
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
+        # onerror: an unreadable directory must fail the gate, not vanish.
+        for dirpath, dirnames, filenames in os.walk(base, onerror=_walk_error):
             dirnames[:] = [d for d in dirnames if not _skip_dir(d)]
             for name in filenames:
                 path = Path(dirpath) / name
@@ -239,10 +244,16 @@ PIPEFAIL_RE = re.compile(
 PIPE_STATUS_RE = re.compile(r"\$\?")
 PIPESTATUS_RE = re.compile(r"\$\{?PIPESTATUS\[0\]\}?")
 RUN_PREFIX_RE = re.compile(r"^\s*(?:-\s+)?run:\s*")
+QUOTED_SCALAR_RE = re.compile(r"^(\s*)([\"'])(.*)\2\s*$")
 
 
 def _strip_run_prefix(line: str) -> str:
-    return RUN_PREFIX_RE.sub("", line)
+    # Drop a trailing YAML/shell comment first so `run: "cmd" # note` still
+    # exposes the quoted scalar, then unwrap a whole-line quoted YAML scalar
+    # (it is still a real command, unlike a quoted argument to echo).
+    stripped = _strip_shell_comment(RUN_PREFIX_RE.sub("", line))
+    quoted = QUOTED_SCALAR_RE.match(stripped)
+    return quoted.group(1) + quoted.group(3) if quoted else stripped
 
 
 def _scrub_quotes(line: str) -> str:
@@ -252,12 +263,12 @@ def _scrub_quotes(line: str) -> str:
 
 
 def _match_test_command(line: str) -> re.Match[str] | None:
-    return TEST_CMD_RE.search(_strip_run_prefix(_scrub_quotes(line)))
+    return TEST_CMD_RE.search(_scrub_quotes(_strip_run_prefix(line)))
 
 
 def _single_pipe(line: str) -> bool:
     """True when the line contains a shell pipe (not ||, not inside a string)."""
-    return "|" in _scrub_quotes(line).replace("||", "")
+    return "|" in _scrub_quotes(_strip_run_prefix(line)).replace("||", "")
 
 
 def _pipefail_before(lines: list[str], index: int, start: int, command_pos: int) -> bool:
@@ -265,21 +276,54 @@ def _pipefail_before(lines: list[str], index: int, start: int, command_pos: int)
     for k in range(start - 1, index):
         if lines[k].lstrip().startswith("#"):
             continue
-        if PIPEFAIL_RE.search(_strip_run_prefix(lines[k])):
+        if PIPEFAIL_RE.search(_strip_shell_comment(_strip_run_prefix(lines[k]))):
             return True
-    command_line = _strip_run_prefix(_scrub_quotes(lines[index]))
+    command_line = _strip_shell_comment(_scrub_quotes(_strip_run_prefix(lines[index])))
     return any(match.start() < command_pos for match in PIPEFAIL_RE.finditer(command_line))
+
+
+def _strip_shell_comment(line: str) -> str:
+    """Drop a trailing shell comment (quote-aware); `#` in a word is not a comment."""
+    quote = ""
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;&|"):
+            return line[:i]
+    return line
+
+
+def _status_source(line: str) -> str:
+    """Code part that can read a status; comments and bare echo/printf cannot."""
+    code = _strip_shell_comment(_strip_run_prefix(line))
+    if not code.strip():
+        return ""
+    if re.match(r"^\s*(?:echo|printf)\b", code):
+        return ""
+    return code
 
 
 def _status_read_after(lines: list[str], index: int, end: int,
                        pattern: re.Pattern[str]) -> str:
-    if pattern.search(_strip_run_prefix(lines[index])):
+    if pattern.search(_status_source(lines[index])):
         return f"{index + 1}: {lines[index].strip()}"
     for j in range(index + 1, min(index + 4, end)):
         stripped = lines[j].strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if pattern.search(lines[j]):
+        if pattern.search(_status_source(lines[j])):
             return f"{j + 1}: {lines[j].strip()}"
         break
     return ""
@@ -741,7 +785,130 @@ def self_test() -> int:
         findings, _ = gate_exitcode(case)
         cases.append(("exitcode: pipefail in another step does not excuse", len(findings) == 1))
 
-        # 15. Claims gate end-to-end against a real git diff.
+        # 15. Documented inline `run:` forms must be inspected, including a
+        #     whole-line quoted YAML scalar (which is still a shell command).
+        case = root / "workflow_inline_run"
+        _write(
+            case / ".github" / "workflows" / "ci.yml",
+            "jobs:\n  t:\n    steps:\n"
+            "      - run: ctest --test-dir build | tee test.log\n",
+        )
+        findings, _ = gate_exitcode(case)
+        cases.append(("exitcode: inline run ctest | tee fails", len(findings) == 1))
+
+        case = root / "workflow_inline_python"
+        _write(
+            case / ".github" / "workflows" / "ci.yml",
+            "jobs:\n  t:\n    steps:\n"
+            "      - run: python tools/m5_verify.py --events e.csv --warnings w.geojson | tee v.log\n",
+        )
+        findings, _ = gate_exitcode(case)
+        cases.append(("exitcode: inline run m5_verify | tee fails", len(findings) == 1))
+
+        case = root / "workflow_quoted_scalar"
+        _write(
+            case / ".github" / "workflows" / "ci.yml",
+            "jobs:\n  t:\n    steps:\n"
+            "      - run: \"ctest --test-dir build | tee test.log\"\n",
+        )
+        findings, _ = gate_exitcode(case)
+        cases.append(("exitcode: quoted run scalar is inspected", len(findings) == 1))
+
+        case = root / "workflow_quoted_echo"
+        _write(
+            case / ".github" / "workflows" / "ci.yml",
+            "jobs:\n  t:\n    steps:\n"
+            "      - run: echo \"ctest --test-dir build | tee test.log\"\n",
+        )
+        findings, _ = gate_exitcode(case)
+        cases.append(("exitcode: quoted command text is ignored", not findings))
+
+        # 16. Each pipefail/PIPESTATUS bypass gets its own mutation.
+        bypass_cases = {
+            "comment pipefail does not excuse": (
+                "#!/bin/sh\n# set -o pipefail\n"
+                "./build/Release/cappedweather_core_tests | tee log\n"
+            ),
+            "echo pipefail does not excuse": (
+                "#!/bin/sh\necho set -o pipefail\n"
+                "./build/Release/cappedweather_core_tests | tee log\n"
+            ),
+            "quoted echo pipefail does not excuse": (
+                "#!/bin/sh\necho 'set -o pipefail'\n"
+                "./build/Release/cappedweather_core_tests | tee log\n"
+            ),
+            "later-line pipefail does not excuse": (
+                "#!/bin/sh\n./build/Release/cappedweather_core_tests | tee log\n"
+                "set -o pipefail\n"
+            ),
+            "same-line later pipefail does not excuse": (
+                "#!/bin/sh\n./build/Release/cappedweather_core_tests | tee log; set -o pipefail\n"
+            ),
+            "PIPESTATUS[1] does not excuse": (
+                "#!/bin/sh\n./build/Release/cappedweather_core_tests | tee log\n"
+                "status=${PIPESTATUS[1]}\n"
+            ),
+            "PIPESTATUS[0] hidden in a comment does not excuse": (
+                "#!/bin/sh\n./build/Release/cappedweather_core_tests | tee log\n"
+                "# status=${PIPESTATUS[0]}\n"
+            ),
+        }
+        for label, script in bypass_cases.items():
+            case = root / ("bypass_" + re.sub(r"[^a-z0-9]+", "_", label.lower()))
+            _write(case / "run.sh", script)
+            findings, _ = gate_exitcode(case)
+            cases.append((f"exitcode: {label}", len(findings) == 1))
+
+        case = root / "pipestatus_same_line"
+        _write(
+            case / "run.sh",
+            "#!/bin/sh\n"
+            "./build/Release/cappedweather_core_tests | tee log; status=${PIPESTATUS[0]}\n",
+        )
+        findings, _ = gate_exitcode(case)
+        cases.append(("exitcode: same-line PIPESTATUS[0] passes", not findings))
+
+        # 17. Build trees are prefix-skipped (P3-12).
+        case = root / "build_skip"
+        for subdir in ("build-merge", "cmake-build-debug", "_CPack_Packages"):
+            _write(
+                case / subdir / "ci.yml",
+                "jobs:\n  t:\n    steps:\n      - run: ctest | tee test.log\n",
+            )
+        findings, scanned = gate_exitcode(case)
+        cases.append(("exitcode: build trees are prefix-skipped",
+                      not findings and scanned == 0))
+
+        # 18. Unreadable scanned files fail; the CLI exits non-zero (P3-6).
+        case = root / "unreadable"
+        _write(case / "run.sh", "#!/bin/sh\n./build/Release/cappedweather_core_tests\n")
+        _write(case / "tests" / "bad_map.cpp", "void f() {}\n")
+        original_read_text = globals()["read_text"]
+
+        def unreadable(path: Path, _original=original_read_text) -> str:
+            if path.name in ("run.sh", "bad_map.cpp"):
+                raise OSError("simulated permission denied")
+            return _original(path)
+
+        globals()["read_text"] = unreadable
+        try:
+            frame_findings, _ = gate_frames(case)
+            exit_findings, _ = gate_exitcode(case)
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                exit_code = main(["--root", str(case), "--gate", "exitcode"])
+        finally:
+            globals()["read_text"] = original_read_text
+        cases.append(("frames: unreadable scanned file fails", len(frame_findings) == 1))
+        cases.append(("exitcode: unreadable scanned file fails", len(exit_findings) == 1))
+        cases.append(("exitcode: unreadable file makes main exit 1", exit_code == 1))
+
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            missing_root_code = main(["--root", str(root / "does-not-exist"), "--gate", "frames"])
+        cases.append(("gate: missing scan root exits 2", missing_root_code == 2))
+
+        # 19. Claims gate end-to-end against a real git diff.
         repo = root / "claims_repo"
         repo.mkdir()
 
@@ -779,6 +946,11 @@ def self_test() -> int:
                         not findings and len(reviews) == 1,
                     )
                 )
+                for label, base in (("unknown", "no-such-ref"), ("empty", "")):
+                    with contextlib.redirect_stdout(io.StringIO()), \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        code = main(["--root", str(repo), "--gate", "claims", "--base", base])
+                    cases.append((f"claims: {label} --base exits 2", code == 2))
             else:
                 print("  SKIP  claims: could not commit the docs companion")
         else:
@@ -849,6 +1021,9 @@ def main(argv: list[str]) -> int:
     if args.self_test:
         return self_test()
     root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
+    if not root.is_dir():
+        print(f"FAILED: scan root is not a directory: {root}", file=sys.stderr)
+        return 2
     gates = [g.strip() for g in args.gate.split(",") if g.strip()]
     unknown = [g for g in gates if g not in GATE_IDS]
     if unknown:

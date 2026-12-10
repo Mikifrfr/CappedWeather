@@ -96,7 +96,7 @@ DerivedProductSummary appendDerivedProducts(DecodedChunk& chunk,
 
 // Rain-rate relation applied to every gate of every volume in the window.
 // Constants and the reasons each relation fails are recorded in
-// docs/rainfall-validation.md; none of the three is scored against a gauge.
+// docs/archive/rainfall-validation.md; none of the three is scored against a gauge.
 enum class RainfallRelation : std::uint8_t {
     // R = (Z / zrA)^(1/zrB), Marshall-Palmer defaults.
     MarshallPalmer = 0,

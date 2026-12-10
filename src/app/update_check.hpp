@@ -28,7 +28,7 @@
 
 namespace cappedweather {
 
-// This build's version from the CMake project version ("0.7.0"); "unknown"
+// This build's version from the CMake project version ("1.0.0"); "unknown"
 // when the macro is absent (development builds).
 QString currentAppVersion();
 
@@ -39,7 +39,7 @@ struct UpdateVersion {
     bool valid = false;
 };
 
-// "v0.7.0" / "0.7.0" / "0.7" (missing parts are zero). Anything else is
+// "v1.0.0" / "1.0.0" / "1.0" (missing parts are zero). Anything else is
 // invalid, never coerced.
 UpdateVersion parseAppVersion(const QString& text);
 // -1/0/+1 on two valid versions; never called with invalid ones.

@@ -2,7 +2,7 @@
 """Score rotation detections against TOR warnings and/or SPC tornado reports.
 
 Mirrors tools/m5_verify.py semantics so rotation numbers are directly
-comparable to the lightning-jump validation in docs/validation-2025-05-16.md:
+comparable to the lightning-jump validation in docs/archive/validation-2025-05-16.md:
 POD / FAR / CSI + lead-time distribution.
 
 Detection CSV (from tools/rotation_replay --csv):
@@ -37,6 +37,16 @@ import statistics
 from dataclasses import asdict, dataclass
 
 UTC = dt.timezone.utc
+
+# Exact header tools/rotation_replay --csv writes; also the header used when a
+# quiet control has no replayable volumes and must be scored as zero detections.
+DETECTION_HEADER = (
+    "volume_time,volume_file,kind,lat,lon,delta_v_mps,diameter_km,depth_m,tilts,"
+    "min_cc,max_ref_dbz"
+)
+DETECTION_KEY_COLUMNS = ("volume_time", "kind", "lat", "lon")
+DETECTION_PHYSICAL_COLUMNS = ("delta_v_mps", "depth_m", "diameter_km")
+DEFAULT_KINDS = "TVS,MESO"
 
 
 @dataclass(frozen=True)
@@ -112,27 +122,46 @@ def load_detections(path: pathlib.Path, kinds: set[str],
                     window: tuple[dt.datetime | None, dt.datetime | None] = (None, None),
                     allow_empty: bool = False) -> list[Detection]:
     out = []
-    with path.open(newline="", encoding="utf-8") as stream:
-        for line, row in enumerate(csv.DictReader(stream), 2):
-            kind = row.get("kind", "").strip().upper()
+    # utf-8-sig: a BOM must not hide the header from DictReader.
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        reader = csv.DictReader(stream)
+        fieldnames = [str(name).strip() for name in (reader.fieldnames or [])]
+        missing = [column for column in DETECTION_KEY_COLUMNS if column not in fieldnames]
+        if kinds & {"TVS", "MESO"}:
+            missing += [column for column in DETECTION_PHYSICAL_COLUMNS
+                        if column not in fieldnames]
+        if missing:
+            raise ValueError(
+                f"{path}: missing detection column(s): {', '.join(missing)}"
+            )
+        for line, row in enumerate(reader, 2):
+            kind = str(row.get("kind") or "").strip().upper()
             if kinds and kind not in kinds:
                 continue
             try:
-                when = parse_time(row["volume_time"])
-                lat, lon = float(row["lat"]), float(row["lon"])
-            except (KeyError, ValueError) as exc:
+                when = parse_time(str(row.get("volume_time") or ""))
+                lat, lon = float(str(row.get("lat") or "")), float(str(row.get("lon") or ""))
+            except (ValueError, TypeError) as exc:
                 raise ValueError(f"{path}:{line}: invalid detection row: {exc}") from None
             if not (math.isfinite(lat) and math.isfinite(lon)
                     and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
                 raise ValueError(f"{path}:{line}: invalid detection position {lat:g},{lon:g}")
             required = kind in ("TVS", "MESO")
-            delta_v = _detection_float(row, "delta_v_mps", path, line, required)
-            _detection_float(row, "depth_m", path, line, required)
-            _detection_float(row, "diameter_km", path, line, required)
-            if required and (delta_v is None or delta_v <= 0.0):
-                raise ValueError(
-                    f"{path}:{line}: {kind} delta_v_mps must be a cyclonic (positive) value"
-                )
+            if required:
+                delta_v = _detection_float(row, "delta_v_mps", path, line, True)
+                depth = _detection_float(row, "depth_m", path, line, True)
+                diameter = _detection_float(row, "diameter_km", path, line, True)
+                if delta_v is None or delta_v <= 0.0:
+                    raise ValueError(
+                        f"{path}:{line}: {kind} delta_v_mps must be a cyclonic (positive) value"
+                    )
+                if depth is None or depth <= 0.0:
+                    raise ValueError(f"{path}:{line}: {kind} depth_m must be positive")
+                if diameter is None or diameter <= 0.0:
+                    raise ValueError(f"{path}:{line}: {kind} diameter_km must be positive")
+            else:
+                for field in DETECTION_PHYSICAL_COLUMNS:
+                    _detection_float(row, field, path, line, False)
             out.append(Detection(when, kind, lat, lon))
     if not out and not allow_empty:
         raise ValueError(f"{path}: no detections for kinds {','.join(sorted(kinds))}")
@@ -329,7 +358,7 @@ def main() -> int:
     p.add_argument("--reports", type=pathlib.Path)
     p.add_argument("--convective-date")
     p.add_argument("--phenomena", default="TO")
-    p.add_argument("--kinds", default="TVS,MESO")
+    p.add_argument("--kinds", default=DEFAULT_KINDS)
     p.add_argument("--report-kind", default="tornado", choices=("tornado", "wind", "hail"),
                    help="which SPC report section --reports scores")
     p.add_argument("--min-size-in", type=float, default=0.0,

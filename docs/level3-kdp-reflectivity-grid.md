@@ -4,7 +4,7 @@ Status: **decided** (card `t_f4d324e8`, 2026-10-22). Implementation: `t_cde4dc7d
 (decode); the single-tilt guard this exposes: `t_639665e7` (science); the
 first-bin convention it exposed: `t_1163d425` (decided 2026-10-22, below). This
 file is the decision record; it does not claim any validation of R(KDP) itself
-(see `rainfall-validation.md`).
+(see `docs/archive/rainfall-validation.md`).
 
 Supersedes the open acceptance line in `t_0d919180` ("KDP on rays that also carry
 reflectivity at the same geometry"). The decoder was finished; the missing piece
@@ -280,7 +280,7 @@ moves the depth and flag counts slightly, and `t_639665e7` moves
    `NonMeteorological` veto cannot run on it. Product 162 (N0C) is a separate,
    later pairing decision.
 4. **R(KDP) is still unscored.** No gauge or MRMS comparison exists
-   (`rainfall-validation.md`). This decision makes the relation runnable on real
+   (`docs/archive/rainfall-validation.md`). This decision makes the relation runnable on real
    data; it does not validate it.
 5. **Level III gate 0 is the radar's near field.** With the first-bin convention
    above, bin 0 (0-250 m) is mapped and scored like any other gate: it is a
