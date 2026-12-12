@@ -13,13 +13,16 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Exercise the real Windows/macOS packaging jobs without touching a release.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   windows:
-    runs-on: windows-latest
+    # windows-latest moved to VS 2026; the generator below requires VS 2022.
+    runs-on: windows-2022
     defaults:
       run:
         shell: pwsh
@@ -37,13 +40,14 @@ jobs:
           if (-not $root) { $root = "C:\vcpkg" }
           $vcpkg = Join-Path $root "vcpkg.exe"
           if (-not (Test-Path $vcpkg)) { throw "vcpkg.exe not found at $vcpkg" }
+          "CAPPEDWEATHER_VCPKG_ROOT=$root" >> $env:GITHUB_ENV
           & $vcpkg install netcdf-c:x64-windows hdf5:x64-windows
 
       - name: Configure (fail-fast on missing live-data deps and shader tools)
         run: |
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_PREFIX_PATH="C:/Qt/6.8.3/msvc2022_64" `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:CAPPEDWEATHER_VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DCAPPEDWEATHER_REQUIRE_SHADER_TOOLS=ON
 
       - name: Build
@@ -94,7 +98,18 @@ jobs:
             throw "NSIS installer is missing LICENSE"
           }
 
-      - name: Publish to GitHub Release
+      - name: Upload Windows packages (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: CappedWeather-Windows-AMD64
+          path: |
+            build/CappedWeather-*Windows*.exe
+            dist/CappedWeather-*Windows-AMD64.zip
+          if-no-files-found: error
+
+      - name: Attach packages to draft GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -104,6 +119,7 @@ jobs:
           generate_release_notes: true
 
   linux:
+    if: github.event_name == 'push'
     runs-on: ubuntu-22.04
     defaults:
       run:
@@ -166,7 +182,8 @@ jobs:
           tail -5 /tmp/apprun_smoke.log || true
           test "$rc" = 124 || test "$rc" = 0
 
-      - name: Publish to GitHub Release
+      - name: Attach package to draft GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: CappedWeather-*Linux*.tgz
@@ -289,7 +306,8 @@ jobs:
           path: CappedWeather-*macOS*.tgz
           if-no-files-found: error
 
-      - name: Publish to GitHub Release
+      - name: Attach package to draft GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: CappedWeather-*macOS*.tgz

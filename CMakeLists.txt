@@ -231,6 +231,18 @@ if(CAPPEDWEATHER_BUILD_APP)
     find_package(Qt6 6.4 COMPONENTS ShaderTools QUIET)
     set(CAPPEDWEATHER_QT_SHADER_TOOLS ${Qt6ShaderTools_FOUND})
 
+    if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
+        # Older Qt builds (including CI's 6.8.3) add AGL even when the SDK
+        # doesn't have it. Qt removed that unused dependency in cdb33c3d562.
+        # Keep OpenGL and leave already-fixed Qt packages unchanged.
+        get_target_property(_qt_opengl_links WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
+        if(_qt_opengl_links)
+            list(FILTER _qt_opengl_links EXCLUDE REGEX "^(-framework +AGL|(.*/)?AGL[.]framework(/.*)?)$")
+            set_property(TARGET WrapOpenGL::WrapOpenGL PROPERTY INTERFACE_LINK_LIBRARIES "${_qt_opengl_links}")
+        endif()
+        unset(_qt_opengl_links)
+    endif()
+
     if(CAPPEDWEATHER_QT_FOUND AND BZip2_FOUND)
         qt_standard_project_setup()
         get_filename_component(CAPPEDWEATHER_QT_ROOT "${Qt6_DIR}/../../.." ABSOLUTE)
