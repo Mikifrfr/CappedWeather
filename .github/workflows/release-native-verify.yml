@@ -1,0 +1,212 @@
+name: Verify release packages (Windows and macOS)
+
+on:
+  push:
+    branches: [ci/cappedweather-release-fix-verify]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # windows-latest moved to VS 2026; the generator below requires VS 2022.
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3 (MSVC2022_64 + Multimedia + Shader Tools)
+        run: |
+          pip install aqtinstall
+          aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 -m qtmultimedia qtshadertools -O C:\Qt
+
+      - name: Install netCDF-C + HDF5 via vcpkg
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) { $root = "C:\vcpkg" }
+          $vcpkg = Join-Path $root "vcpkg.exe"
+          if (-not (Test-Path $vcpkg)) { throw "vcpkg.exe not found at $vcpkg" }
+          "CAPPEDWEATHER_VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          & $vcpkg install netcdf-c:x64-windows hdf5:x64-windows
+
+      - name: Configure (fail-fast on missing live-data deps and shader tools)
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_PREFIX_PATH="C:/Qt/6.8.3/msvc2022_64" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:CAPPEDWEATHER_VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DCAPPEDWEATHER_REQUIRE_SHADER_TOOLS=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package portable folder + ZIP (fail-closed)
+        run: |
+          ./packaging/windows-bundle.ps1 -BuildDir build `
+            -QtRoot C:/Qt/6.8.3/msvc2022_64 -OutputDir dist
+          $zip = Get-ChildItem dist/CappedWeather-*Windows-AMD64.zip | Select-Object -First 1
+          if (-not $zip) { throw "portable ZIP was not produced" }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath dist/verify -Force
+          $root = Get-ChildItem dist/verify -Directory | Select-Object -First 1
+          foreach ($required in @(
+              "CappedWeather.exe", "Qt6Core.dll", "platforms/qwindows.dll",
+              "shaders/volume.vert", "shaders/volume.frag",
+              "data/verification/cases.json", "data/rotation_cases/cases.json",
+              "LICENSE", "README.md")) {
+            if (-not (Test-Path (Join-Path $root.FullName $required))) {
+              throw "portable ZIP missing $required"
+            }
+          }
+          if (-not (Get-ChildItem (Join-Path $root.FullName "tls") -Filter *.dll)) {
+            throw "portable ZIP missing TLS plugins"
+          }
+
+      - name: Package NSIS installer (fail-closed)
+        run: |
+          # -B keeps the installer next to the CPack config; without it CPack
+          # writes to the current working directory (the repo root), while the
+          # upload step and the checks below expect build/.
+          cpack --config build/CPackConfig.cmake -C Release -G NSIS -B build
+          $installer = Get-ChildItem build/CappedWeather-*Windows*.exe | Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer was not produced" }
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = (Get-Command 7z.exe).Source }
+          $listing = & $sevenZip l $installer.FullName
+          if (-not ($listing | Select-String -Pattern 'share[\\/]cappedweather[\\/]shaders[\\/]volume\.vert')) {
+            throw "NSIS installer is missing shader sources"
+          }
+          if (-not ($listing | Select-String -Pattern 'data[\\/]verification[\\/]cases\.json')) {
+            throw "NSIS installer is missing the data subset"
+          }
+          if (-not ($listing | Select-String -SimpleMatch "LICENSE")) {
+            throw "NSIS installer is missing LICENSE"
+          }
+
+      - name: Upload Windows packages (dry run)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CappedWeather-Windows-AMD64
+          path: |
+            build/CappedWeather-*Windows*.exe
+            dist/CappedWeather-*Windows-AMD64.zip
+          if-no-files-found: error
+
+  macos:
+    # Apple Silicon: the vcpkg triplet and CMAKE_OSX_ARCHITECTURES are pinned
+    # to arm64 (a universal build would need every dependency built twice and
+    # lipo'd, which vcpkg has no triplet for). The runner class is asserted
+    # below so a change back to Intel fails loudly instead of cross-compiling.
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_VERSION: 6.8.3
+      QT_PREFIX: ${{ github.workspace }}/Qt
+      VCPKG_TRIPLET: arm64-osx
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert an Apple Silicon runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Install Qt 6.8.3 (macOS + Multimedia + Shader Tools)
+        run: |
+          set -eu
+          # A venv, not `pip install --user`: Homebrew's python3 enforces
+          # PEP 668 and refuses user-site installs on the runner image.
+          python3 -m venv "$RUNNER_TEMP/aqt"
+          "$RUNNER_TEMP/aqt/bin/pip" install --quiet --upgrade pip aqtinstall
+          "$RUNNER_TEMP/aqt/bin/aqt" install-qt mac desktop "$QT_VERSION" clang_64 \
+            -m qtmultimedia qtshadertools -O "$QT_PREFIX"
+          echo "CMAKE_PREFIX_PATH=$QT_PREFIX/$QT_VERSION/macos" >> "$GITHUB_ENV"
+
+      - name: Install netCDF-C + HDF5 via vcpkg
+        run: |
+          set -eu
+          VCPKG="${VCPKG_INSTALLATION_ROOT:-}"
+          if [ -z "$VCPKG" ] || [ ! -x "$VCPKG/vcpkg" ]; then
+            VCPKG="$HOME/vcpkg"
+            if [ ! -x "$VCPKG/vcpkg" ]; then
+              git clone --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG"
+              "$VCPKG/bootstrap-vcpkg.sh" -disableMetrics
+            fi
+          fi
+          echo "VCPKG_ROOT=$VCPKG" >> "$GITHUB_ENV"
+          "$VCPKG/vcpkg" install netcdf-c:"$VCPKG_TRIPLET" hdf5:"$VCPKG_TRIPLET"
+
+      - name: Configure (fail-fast on missing live-data deps and shader tools)
+        run: |
+          set -eu
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH" \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET="$VCPKG_TRIPLET" \
+            -DCAPPEDWEATHER_REQUIRE_SHADER_TOOLS=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Test (offscreen)
+        run: ctest --test-dir build -C Release --output-on-failure
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+      - name: Assemble .app bundle + tarball
+        run: sh packaging/macos-bundle.sh build
+
+      - name: Verify bundle contents (executable, license, shaders, data)
+        run: |
+          set -eu
+          APP="$(ls -d dist/*.app | head -n 1)"
+          TGZ="$(ls CappedWeather-*macOS*.tgz | head -n 1)"
+          test -x "$APP/Contents/MacOS/CappedWeather"
+          test -f "$APP/Contents/Resources/LICENSE"
+          test -f "$APP/Contents/Resources/shaders/volume.vert"
+          test -f "$APP/Contents/Resources/shaders/volume.frag"
+          test -f "$APP/Contents/Resources/data/verification/cases.json"
+          test -f "$APP/Contents/Resources/data/rotation_cases/cases.json"
+          tar tzf "$TGZ" > /tmp/macos-tgz-listing.txt
+          grep -q 'CappedWeather.app/Contents/MacOS/CappedWeather' /tmp/macos-tgz-listing.txt
+          grep -q 'CappedWeather.app/Contents/Resources/shaders/volume.vert' /tmp/macos-tgz-listing.txt
+          grep -q 'CappedWeather.app/Contents/Resources/data/verification/cases.json' /tmp/macos-tgz-listing.txt
+
+      - name: Smoke-test the bundle (launch the packaged app offscreen)
+        run: |
+          set -eu
+          APP="$(ls -d dist/*.app | head -n 1)"
+          BIN="$APP/Contents/MacOS/CappedWeather"
+          # The packaged runtime must get past dyld and stay up: a missing or
+          # unbundled dylib kills it in under a second with a non-zero code.
+          QT_QPA_PLATFORM=offscreen "$BIN" > smoke.log 2>&1 &
+          pid=$!
+          rc=0
+          for _ in $(seq 1 25); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              wait "$pid" || rc=$?
+              break
+            fi
+            sleep 1
+          done
+          if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          fi
+          cat smoke.log
+          echo "bundle exit code: $rc (0 = exited on its own or stopped by this step; anything else is a crash)"
+          test "$rc" = 0 || test "$rc" = 143
+
+      - name: Upload the bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CappedWeather-macOS-arm64-preview
+          path: CappedWeather-*macOS*.tgz
+          if-no-files-found: error
